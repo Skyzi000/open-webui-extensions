@@ -44,6 +44,8 @@ def _install_fake_completion(monkeypatch, responder):
 
 
 async def _run_loop(monkeypatch, responder, *, max_iterations):
+    from open_webui.models.users import UserModel
+
     calls = _install_fake_completion(monkeypatch, responder)
     statuses: list[str] = []
 
@@ -51,18 +53,23 @@ async def _run_loop(monkeypatch, responder, *, max_iterations):
         if event.get("type") == "status":
             statuses.append(event["data"]["description"])
 
+    request, user = _FakeRequest(), UserModel(id="u1", role="user")
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
     result = await sub_agent.run_sub_agent_loop(
-        request=_FakeRequest(),
-        user={"id": "u1", "role": "user"},
+        request=request,
+        user=user,
         model_id="m",
-        messages=[
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "task"},
-        ],
+        messages=messages,
         tools_dict={},
         max_iterations=max_iterations,
         event_emitter=emitter,
-        apply_inlet_filters=False,
+        filter_pipeline=await sub_agent.resolve_model_filter_pipeline(False, request, "m", [], user, messages),
+        extra_params={},
+        iteration_note_role="user",
+        compaction=sub_agent.LoopCompactionOptions(),
+        large_results=sub_agent.LargeToolResultOptions(),
+        skills=(),
+        status_truncate_chars=0,
     )
     return result, calls, statuses
 

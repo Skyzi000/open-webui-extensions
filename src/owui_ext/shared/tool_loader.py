@@ -80,7 +80,6 @@ async def build_tools_dict(
     excluded_tool_ids,
     resolved_terminal_id=None,
     resolved_direct_tool_servers=None,
-    include_terminal_agents_md=False,
 ):
     """Assemble a tools_dict from regular, MCP, terminal, direct, and
     builtin sources.
@@ -96,9 +95,8 @@ async def build_tools_dict(
     avoids re-reading ``request.body()`` when the caller already did
     so for its own bookkeeping.
 
-    ``include_terminal_agents_md`` marks callers that construct an internal
-    model conversation: it loads Core's terminal instructions once and
-    omits ``play_animation``, which Core withholds from internal requests.
+    Loads Core's terminal instructions once and omits ``play_animation``,
+    which Core withholds from internal requests.
     """
     import hashlib
     import inspect
@@ -170,9 +168,7 @@ async def build_tools_dict(
             except ImportError:
                 pass
             else:
-                terminal_connections = await maybe_await(
-                    Config.get("terminal_server.connections", None)
-                )
+                terminal_connections = await Config.get("terminal_server.connections", None)
                 if terminal_connections is not None:
                     is_terminal_connection = terminal_id in {
                         connection.get("id") for connection in terminal_connections
@@ -202,7 +198,7 @@ async def build_tools_dict(
     # Fetch file instructions before opening MCP clients so cancellation during
     # this network request cannot strand clients not yet returned to the caller.
     extra_params.pop("__terminal_agents_md__", None)
-    if include_terminal_agents_md and terminal_id and terminal_context_enabled:
+    if terminal_id and terminal_context_enabled:
         try:
             from open_webui.utils.machines import get_machine_agents_md as get_terminal_agents_md
         except ImportError:
@@ -371,8 +367,7 @@ async def build_tools_dict(
         try:
             features = metadata.get("features", {})
 
-            # Core before 0.12.0 omits view_skill here; callers add it with
-            # shared.skills.register_view_skill().
+            # Core 0.8.x lists skills without IDs, so __skill_ids__ is empty and callers add view_skill themselves.
             builtin_extra_params = {
                 "__user__": extra_params.get("__user__"),
                 "__event_emitter__": extra_params.get("__event_emitter__"),
@@ -402,7 +397,7 @@ async def build_tools_dict(
 
                 chat_id = metadata.get("chat_id")
                 read_chat = getattr(Chats, "get_chat_metadata_by_id", Chats.get_chat_by_id)
-                chat = await maybe_await(read_chat(chat_id)) if is_saved_chat_id(chat_id) else None
+                chat = await read_chat(chat_id) if is_saved_chat_id(chat_id) else None
                 builtin_kwargs["is_note_chat"] = bool(
                     chat
                     and (chat.meta or {}).get("internal") is True
@@ -421,8 +416,7 @@ async def build_tools_dict(
                     disabled_builtin_tools.update(BUILTIN_TOOL_CATEGORIES.get(category, set()))
             if not getattr(valves, "ENABLE_SKILLS_TOOLS", True):
                 disabled_builtin_tools.update(BUILTIN_TOOL_CATEGORIES["skills_write"])
-            if include_terminal_agents_md:
-                disabled_builtin_tools.add("play_animation")
+            disabled_builtin_tools.add("play_animation")
 
             knowledge_tools_enabled = bool(getattr(valves, "ENABLE_KNOWLEDGE_TOOLS", True))
             file_tools_enabled = bool(getattr(valves, "ENABLE_FILE_TOOLS", True))

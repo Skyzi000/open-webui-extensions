@@ -112,6 +112,20 @@ async def run_loop(
 
     module = importlib.import_module(module_name)
     sent = []
+    if module_name == "llm_review" and "submission_tool_names" not in kwargs:
+        tools = {
+            **tools,
+            "submit_draft": module.make_submission_tool(
+                spec=module.build_submit_draft_spec(phase="compose", include_sources=False), capture={},
+            ),
+        }
+        kwargs["submission_tool_names"] = {"submit_draft"}
+        responses = list(responses)
+        content = responses[-1]["choices"][0]["message"]["content"]
+        responses[-1] = tool_call("submit_draft", {"draft": content})
+        responses[-1]["choices"][0]["message"]["content"] = content
+    kwargs.setdefault("event_emitter", AsyncMock())
+    kwargs.setdefault("skills", ())
 
     async def complete(*, request, form_data, user, bypass_filter):
         sent.append(copy.deepcopy(form_data))
@@ -126,15 +140,25 @@ async def run_loop(
         "__request__": request, "__user__": user.model_dump(), "__metadata__": {},
         **(extra_params or {}),
     }
+    messages = messages or [{"role": "user", "content": "Find the record"}]
+    filter_pipeline = await module.resolve_model_filter_pipeline(
+        False, request, "model", extra_params["__metadata__"].get("filter_ids", []), user, messages
+    )
     kwargs = dict(
         request=request, user=user, model_id="model", tools_dict=tools,
-        messages=messages or [{"role": "user", "content": "Find the record"}],
-        max_iterations=max_iterations or len(responses), apply_inlet_filters=False,
+        messages=messages, filter_pipeline=filter_pipeline,
+        max_iterations=max_iterations or len(responses),
         extra_params=extra_params, **kwargs,
     )
     if module_name == "sub_agent":
+        kwargs.setdefault("iteration_note_role", "user")
+        kwargs.setdefault("compaction", module.LoopCompactionOptions())
+        kwargs.setdefault("large_results", module.LargeToolResultOptions())
+        kwargs.setdefault("status_truncate_chars", 0)
         result = await module.run_sub_agent_loop(**kwargs)
     else:
+        if module_name != "llm_review":
+            kwargs.setdefault("status_truncate_chars", 0)
         result = await module.run_agent_loop(**kwargs, agent_name="agent")
     return result, sent, extra_params
 
@@ -511,6 +535,7 @@ async def test_agents_sharing_loaded_tools_keep_their_own_skill_versions(monkeyp
     await sub_agent.execute_tool_call(
         {"id": "call", "function": {"name": "view_skill", "arguments": '{"id": "skill"}'}}, tools,
         {"__request__": request, "__user__": user, "__metadata__": first},
+        state=sub_agent.ToolCallState(),
     )
 
     assert first["chat_context"]["skill_versions"] == {"skill": "version-1"}

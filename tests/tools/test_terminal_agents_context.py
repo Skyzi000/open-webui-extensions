@@ -34,7 +34,6 @@ async def test_agents_read_cancellation_does_not_open_mcp_clients(monkeypatch):
             extra_params={"__metadata__": metadata},
             tool_id_list=["server:mcp:test"], excluded_tool_ids=None,
             resolved_terminal_id="terminal", resolved_direct_tool_servers=[],
-            include_terminal_agents_md=True,
         )
     mcp.assert_not_awaited()
 
@@ -43,6 +42,8 @@ async def test_agents_read_cancellation_does_not_open_mcp_clients(monkeypatch):
     "module", [sub_agent, llm_review, magi_decision_support, multi_model_council]
 )
 async def test_agents_md_is_once_before_task_in_initial_and_final_request(monkeypatch, module):
+    from open_webui.models.users import UserModel
+
     monkeypatch.setitem(sys.modules, machines.__name__, machines)
     calls = []
 
@@ -52,6 +53,11 @@ async def test_agents_md_is_once_before_task_in_initial_and_final_request(monkey
             return {"choices": [{"message": {"content": "", "tool_calls": [{
                 "id": "call-1", "type": "function",
                 "function": {"name": "noop", "arguments": "{}"},
+            }]}}]}
+        if module is llm_review:
+            return {"choices": [{"message": {"content": "done", "tool_calls": [{
+                "id": "submit", "type": "function",
+                "function": {"name": "submit_draft", "arguments": '{"draft":"done"}'},
             }]}}]}
         return {"choices": [{"message": {"content": "done"}}]}
 
@@ -64,30 +70,37 @@ async def test_agents_md_is_once_before_task_in_initial_and_final_request(monkey
     messages = copy.deepcopy(MESSAGES)
     kwargs = {
         "request": SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(MODELS={}))),
-        "user": {"id": "u1", "role": "user"},
+        "user": UserModel(id="u1", role="user"),
         "model_id": "model",
         "messages": messages,
         "tools_dict": {"noop": {"spec": {"name": "noop"}, "callable": noop}},
         "max_iterations": 1,
         "extra_params": {"__terminal_agents_md__": AGENTS_MD},
-        "apply_inlet_filters": False,
+        "skills": (),
     }
+    kwargs["filter_pipeline"] = await module.resolve_model_filter_pipeline(
+        False, kwargs["request"], kwargs["model_id"], [], kwargs["user"], messages
+    )
     if module is sub_agent:
         kwargs["compaction"] = sub_agent.LoopCompactionOptions(enabled=False)
         kwargs["large_results"] = sub_agent.LargeToolResultOptions(mode="raw")
-        result = await sub_agent.run_sub_agent_loop(**kwargs)
+        result = await sub_agent.run_sub_agent_loop(
+            **kwargs, event_emitter=None, iteration_note_role="user", status_truncate_chars=0,
+        )
     else:
         if module is llm_review:
-            from open_webui.models.users import UserModel
-
-            kwargs["filter_pipeline"] = await module.resolve_model_filter_pipeline(
-                False, kwargs["request"], "model", [], UserModel(**kwargs["user"]), messages
+            kwargs["tools_dict"]["submit_draft"] = module.make_submission_tool(
+                spec=module.build_submit_draft_spec(phase="compose", include_sources=False), capture={},
             )
+            kwargs["submission_tool_names"] = {"submit_draft"}
+            kwargs["event_emitter"] = AsyncMock()
             monkeypatch.setattr(
                 module, "resolve_model_filter_pipeline",
                 AsyncMock(side_effect=AssertionError("The supplied route must be reused")),
             )
-        result = await module.run_agent_loop(**kwargs)
+        else:
+            kwargs["status_truncate_chars"] = 0
+        result = await module.run_agent_loop(**kwargs, agent_name="agent")
 
     assert result == "done"
     assert len(calls) == 2
@@ -148,7 +161,6 @@ async def test_review_reuses_agents_md_across_cached_compose_review_and_revise(m
     loop_calls = []
 
     async def load_tools(**kwargs):
-        assert kwargs["include_terminal_agents_md"] is True
         loader_calls.append(kwargs["model"])
         await asyncio.sleep(0)
         kwargs["extra_params"]["__terminal_agents_md__"] = AGENTS_MD

@@ -1,7 +1,7 @@
 """
 title: MAGI decision support
 author: https://github.com/skyzi000
-version: 0.2.28
+version: 0.2.29
 license: MIT
 required_open_webui_version: 0.7.0
 
@@ -300,35 +300,14 @@ async def run_agent_loop(
     tools_dict: dict,
     max_iterations: int,
     extra_params: dict,
-    apply_inlet_filters: bool,
-    agent_name: str = "Agent",
+    filter_pipeline: dict,
+    agent_name: str,
+    skills: list[str],
+    status_truncate_chars: int,
     event_emitter: Optional[Callable] = None,
-    filter_pipeline: Optional[dict] = None,
-    skills: list[str] = (),
-    status_truncate_chars: int = 0,
 ) -> str:
-    from open_webui.models.users import UserModel
-
-    if extra_params is None:
-        extra_params = {}
     generate_chat_completion = core_chat_completion(extra_params)
     tool_request = isolate_tool_request(extra_params.get("__request__"))
-
-    # Prepare user object
-    if isinstance(user, dict):
-        user_obj = UserModel(**user)
-    else:
-        user_obj = user
-
-    if filter_pipeline is None:
-        filter_pipeline = await resolve_model_filter_pipeline(
-            apply_inlet_filters,
-            request,
-            model_id,
-            extra_params.get("__metadata__", {}).get("filter_ids", []),
-            user_obj,
-            messages,
-        )
 
     agent_requests = AgentRequests(
         tools_dict or {}, extra_params, await model_custom_tools(filter_pipeline)
@@ -379,7 +358,7 @@ async def run_agent_loop(
             response = await generate_chat_completion(
                 request=agent_requests.chat_request,
                 form_data=form_data,
-                user=user_obj,
+                user=user,
                 bypass_filter=True,
             )
         except Exception as exc:
@@ -538,7 +517,7 @@ async def run_agent_loop(
         response = await generate_chat_completion(
             request=agent_requests.chat_request,
             form_data=form_data,
-            user=user_obj,
+            user=user,
             bypass_filter=True,
         )
     except Exception as exc:
@@ -886,7 +865,9 @@ class Tools:
                 description=truncate_status(
                     f"[{role_name}] Failed: {failures[role_name]}",
                     self.valves.STATUS_TRUNCATE_CHARS,
-                )
+                ),
+                status="in_progress",
+                done=False,
             )
 
         # Share tools and loaded context per effective model while each role
@@ -913,7 +894,6 @@ class Tools:
                 extra_params=loader_extra_params,
                 tool_id_list=tool_id_list,
                 excluded_tool_ids=excluded_tool_ids,
-                include_terminal_agents_md=True,
             )
             # Record live clients before skill setup can fail or be cancelled.
             if mcp_clients:
@@ -955,7 +935,6 @@ class Tools:
                 tools_dict=tools_dict,
                 max_iterations=self.valves.MAX_ITERATIONS,
                 extra_params=agent_extra_params,
-                apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
                 filter_pipeline=filter_pipeline,
                 skills=parent_skills,
                 agent_name=role_name,

@@ -46,11 +46,7 @@ def extract_direct_tool_server_prompts(direct_tools: Mapping[str, dict]) -> list
     prompts: list[str] = []
     seen_prompts: set[str] = set()
     for tool in direct_tools.values():
-        if not isinstance(tool, dict):
-            continue
-        server = tool.get("server")
-        if not isinstance(server, dict):
-            continue
+        server = tool["server"]
         system_prompt = server.get("system_prompt")
         if isinstance(system_prompt, str):
             stripped_prompt = system_prompt.strip()
@@ -193,8 +189,6 @@ def build_direct_tools_dict(
     """Build direct tool entries compatible with Open WebUI middleware."""
     direct_tools: dict = {}
     for server in tool_servers:
-        if not isinstance(server, dict):
-            continue
         specs = server.get("specs", [])
         if not isinstance(specs, list) or not specs:
             continue

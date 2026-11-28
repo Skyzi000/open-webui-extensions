@@ -200,6 +200,7 @@ async def test_execute_tool_call_structures_terminal_file_and_keeps_nested_event
         tools_dict=tools_dict,
         extra_params={"__metadata__": {"chat_id": "chat-1"}},
         event_emitter=event_emitter,
+        state=module.ToolCallState(),
     )
 
     payload = json.loads(result["content"])
@@ -219,7 +220,17 @@ async def test_execute_tool_call_structures_terminal_file_and_keeps_nested_event
     )
 
 
+@pytest.fixture
+def core_binds_tools_asynchronously(monkeypatch):
+    """Parallel Tools needs Core 0.11.0+, whose get_updated_tool_function is async."""
+    async def get_updated_tool_function(function, extra_params):
+        return function
+
+    monkeypatch.setattr(sys.modules["open_webui.utils.tools"], "get_updated_tool_function", get_updated_tool_function)
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("core_binds_tools_asynchronously")
 @pytest.mark.parametrize("inline", [False, True])
 async def test_parallel_tools_structures_terminal_file_on_real_execution_path(inline):
     events = []
@@ -1053,9 +1064,7 @@ async def test_multi_model_council_resolves_terminal_once_before_parallel_member
         excluded_tool_ids,
         resolved_terminal_id=None,
         resolved_direct_tool_servers=None,
-        include_terminal_agents_md=False,
     ):
-        assert include_terminal_agents_md is True
         build_tools_terminal_ids.append(resolved_terminal_id)
         return {}, {}
 
@@ -1439,6 +1448,7 @@ async def test_magi_build_tools_dict_without_terminal_symbol_keeps_builtin(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("core_binds_tools_asynchronously")
 @pytest.mark.parametrize("caller_holds_it", [True, False])
 async def test_parallel_tools_run_tools_parallel_resolves_terminal_tools(
     dummy_request, mock_user, caller_holds_it
@@ -1490,7 +1500,8 @@ async def test_execute_tool_call_rejects_non_object_arguments(module, arguments)
     result = await module.execute_tool_call(
         tool_call={"id": "invalid-args", "function": {"name": "tool", "arguments": arguments}},
         tools_dict={"tool": {"callable": tool, "spec": make_spec()}},
-        extra_params={},
+        extra_params={"__metadata__": {}},
+        state=module.ToolCallState(),
     )
 
     assert calls == []
@@ -1518,8 +1529,9 @@ async def test_sub_agent_execute_tool_call_not_found_does_not_emit_terminal_even
     result = await sub_agent.execute_tool_call(
         tool_call=tool_call,
         tools_dict={},
-        extra_params={},
+        extra_params={"__metadata__": {}},
         event_emitter=event_emitter,
+        state=sub_agent.ToolCallState(),
     )
 
     assert "Tool 'display_file' not found" in result["content"]
@@ -1555,8 +1567,9 @@ async def test_sub_agent_execute_tool_call_exception_does_not_emit_terminal_even
     result = await sub_agent.execute_tool_call(
         tool_call=tool_call,
         tools_dict=tools_dict,
-        extra_params={},
+        extra_params={"__metadata__": {}},
         event_emitter=event_emitter,
+        state=sub_agent.ToolCallState(),
     )
 
     assert result["content"].startswith("Error:")
@@ -1581,8 +1594,9 @@ async def test_multi_model_council_execute_tool_call_not_found_does_not_emit_ter
     result = await multi_model_council.execute_tool_call(
         tool_call=tool_call,
         tools_dict={},
-        extra_params={},
+        extra_params={"__metadata__": {}},
         event_emitter=event_emitter,
+        state=multi_model_council.ToolCallState(),
     )
 
     assert "Tool 'display_file' not found" in result["content"]
@@ -1607,8 +1621,9 @@ async def test_magi_execute_tool_call_not_found_does_not_emit_terminal_event():
     result = await magi_decision_support.execute_tool_call(
         tool_call=tool_call,
         tools_dict={},
-        extra_params={},
+        extra_params={"__metadata__": {}},
         event_emitter=event_emitter,
+        state=magi_decision_support.ToolCallState(),
     )
 
     assert "Tool 'display_file' not found" in result["content"]
@@ -1995,6 +2010,7 @@ async def test_sub_agent_execute_direct_tool_uses_event_call_and_session_id():
             "__metadata__": {"session_id": "sess-sub-agent"},
         },
         event_emitter=event_emitter,
+        state=sub_agent.ToolCallState(),
     )
 
     payload = json.loads(result["content"])
@@ -2143,6 +2159,7 @@ async def test_sub_agent_execute_direct_tool_without_event_call_fails_without_te
         tools_dict=tools_dict,
         extra_params={"__metadata__": {"session_id": "sess-sub-agent"}},
         event_emitter=event_emitter,
+        state=sub_agent.ToolCallState(),
     )
 
     assert result["content"].startswith("Error:")
@@ -2928,7 +2945,7 @@ async def test_user_shell_gate_preserves_regular_tools_with_the_same_name(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["enabled", "disabled_valve", "disabled_model", "no_terminal", "batch", "legacy", "no_file"]
+    "case", ["enabled", "disabled_valve", "disabled_model", "no_terminal", "legacy", "no_file"]
 )
 async def test_tool_loader_reads_terminal_agents_md_once_when_requested(
     monkeypatch, dummy_request, case
@@ -2957,7 +2974,6 @@ async def test_tool_loader_reads_terminal_agents_md_once_when_requested(
         excluded_tool_ids=None,
         resolved_terminal_id="" if case == "no_terminal" else "terminal-1",
         resolved_direct_tool_servers=[],
-        include_terminal_agents_md=case != "batch",
     )
 
     assert calls == (["terminal-1"] if case in {"enabled", "no_file"} else [])

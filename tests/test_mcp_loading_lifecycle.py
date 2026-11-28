@@ -96,6 +96,7 @@ def mcp_lifecycle(monkeypatch):
             mcp_tool_ids=["server:mcp:first", "server:mcp:second"],
             extra_params={"__event_emitter__": state.emitter, **kwargs.get("extra_params", {})},
             metadata=kwargs.get("metadata", {}),
+            debug=False,
         )
 
     async def cancelled_acquisition(acquire):

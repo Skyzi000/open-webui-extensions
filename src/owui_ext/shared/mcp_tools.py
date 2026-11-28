@@ -73,17 +73,14 @@ async def _build_mcp_headers_with_core(
     except ImportError:
         return None
 
-    result = await _mcp_maybe_await(
-        build_tool_server_headers(
-            connection,
-            request,
-            user,
-            server_id=server_id,
-            metadata=metadata,
-            extra_params=extra_params,
-        )
+    headers, _cookies = await build_tool_server_headers(
+        connection,
+        request,
+        user,
+        server_id=server_id,
+        metadata=metadata,
+        extra_params=extra_params,
     )
-    headers = result[0] if isinstance(result, tuple) else result
     if not isinstance(headers, dict):
         # Only a missing helper is a legacy Open WebUI compatibility case.
         # Once the core helper exists, exceptions or contract violations point
@@ -174,9 +171,7 @@ async def _get_tool_server_connections(request: Request) -> list[dict]:
 
     if Config is not None:
         try:
-            connections = await _mcp_maybe_await(
-                Config.get("tool_server.connections", None)
-            )
+            connections = await Config.get("tool_server.connections", None)
             if connections is not None:
                 return connections if isinstance(connections, list) else []
         except Exception as exc:
@@ -197,7 +192,7 @@ async def resolve_mcp_tools(
     mcp_tool_ids: list[str],
     extra_params: dict,
     metadata: dict,
-    debug: bool = False,
+    debug: bool,
 ) -> tuple[dict, dict]:
     """Resolve MCP ``server:mcp:`` tool IDs into tool callables and live clients.
 
@@ -208,14 +203,7 @@ async def resolve_mcp_tools(
     so the caller can ``cleanup_mcp_clients`` them when tool execution
     is complete.
     """
-    try:
-        from open_webui.utils.mcp.client import MCPClient
-    except ImportError:
-        if debug and mcp_tool_ids:
-            _mcp_tools_log.info(
-                "MCPClient unavailable; skipping MCP tool resolution"
-            )
-        return {}, {}
+    from open_webui.utils.mcp.client import MCPClient
 
     from open_webui.utils.misc import is_string_allowed
 
@@ -297,14 +285,9 @@ async def resolve_mcp_tools(
                         await emit_warning(f"MCP server '{server_id}' is disabled")
                         continue
 
-                    try:
-                        has_access = await _mcp_maybe_await(
-                            has_connection_access(user, mcp_server_connection)
-                        )
-                    except TypeError:
-                        has_access = await _mcp_maybe_await(
-                            has_connection_access(user, mcp_server_connection, None)
-                        )
+                    has_access = await _mcp_maybe_await(
+                        has_connection_access(user, mcp_server_connection)
+                    )
 
                     if not has_access:
                         _mcp_tools_log.warning(

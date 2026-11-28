@@ -301,11 +301,11 @@ def _canonicalize_files_value(value: Any) -> Any:
     return _canonicalize_file_attachment_value(value)
 
 
-def _canonicalize_source_value(value: Any, *, source_root: bool = False) -> Any:
+def _canonicalize_source_value(value: Any) -> Any:
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key in sorted(value.keys()):
-            if source_root and key in _TRANSIENT_SOURCE_KEYS:
+            if key in _TRANSIENT_SOURCE_KEYS:
                 continue
             item = _canonicalize_general_value(value[key])
             if _is_empty_canonical_value(item):
@@ -319,11 +319,11 @@ def _canonicalize_sources_value(value: Any) -> Any:
     if isinstance(value, list):
         out = []
         for item in value:
-            canonical_item = _canonicalize_source_value(item, source_root=True)
+            canonical_item = _canonicalize_source_value(item)
             if not _is_empty_canonical_value(canonical_item):
                 out.append(canonical_item)
         return out
-    return _canonicalize_source_value(value, source_root=True)
+    return _canonicalize_source_value(value)
 
 
 def _canonicalize_tool_definition_for_token_extra(value: Any) -> Any:
@@ -512,7 +512,7 @@ def _estimate_large_text_tokens_sampling(
     text: str,
     *,
     encoder: Any,
-    overhead: int = MESSAGE_TOKEN_OVERHEAD,
+    overhead: int,
 ) -> int | None:
     """Estimate token count for large text via 3-point sampling.
 
@@ -583,7 +583,7 @@ def _estimate_text_tokens_with_encoder(
     text: str,
     *,
     encoder: Any,
-    overhead: int = MESSAGE_TOKEN_OVERHEAD,
+    overhead: int,
 ) -> int | None:
     if len(text.encode("utf-8", errors="ignore")) > MESSAGE_TOKEN_EXACT_ENCODE_MAX_BYTES:
         return _estimate_large_text_tokens_sampling(
@@ -621,7 +621,6 @@ def _estimate_message_tokens_with_encoder(
 def estimate_messages_tokens(
     messages: list[dict[str, Any]],
     *,
-    request: Any = None,
     encoder: Any = None,
     encoding_name: str | None = None,
 ) -> int | None:
@@ -630,7 +629,7 @@ def estimate_messages_tokens(
     resolved_encoder = encoder
     resolved_encoding_name = encoding_name
     if resolved_encoder is None:
-        resolved_encoder, resolved_encoding_name = _get_tiktoken_encoder(request)
+        resolved_encoder, resolved_encoding_name = _get_tiktoken_encoder()
     if resolved_encoder is None:
         return None
     if not resolved_encoding_name:
@@ -684,8 +683,7 @@ def _body_token_extra_text(body: dict[str, Any]) -> str:
 def estimate_body_tokens(
     body: dict[str, Any],
     *,
-    request: Any = None,
-    encoder: Any = None,
+    encoder: Any,
     encoding_name: str | None = None,
 ) -> int | None:
     if not isinstance(body, dict):
@@ -695,16 +693,11 @@ def estimate_body_tokens(
         return None
     resolved_encoder = encoder
     resolved_encoding_name = encoding_name
-    if resolved_encoder is None:
-        resolved_encoder, resolved_encoding_name = _get_tiktoken_encoder(request)
-    if resolved_encoder is None:
-        return None
     if not resolved_encoding_name:
         resolved_encoding_name = str(getattr(resolved_encoder, "name", "unknown"))
 
     total = estimate_messages_tokens(
         messages,
-        request=request,
         encoder=resolved_encoder,
         encoding_name=str(resolved_encoding_name),
     )
@@ -799,7 +792,6 @@ def build_loop_input_fingerprint(
     tools_param: Any,
     filter_identity: Any,
     stable_messages: list[dict[str, Any]],
-    body_extras: dict[str, Any] | None = None,
 ) -> str:
     payload = {
         "family": "agent-loop-input-v1",
@@ -810,7 +802,7 @@ def build_loop_input_fingerprint(
         "messages_hash": _json_hash(
             [canonicalize_message_for_token_estimate(message) for message in stable_messages]
         ),
-        "body_extras": _canonicalize_general_value(body_extras or {}),
+        "body_extras": {},
     }
     return _json_hash(payload)
 
@@ -877,7 +869,6 @@ class LoopCompactionCut:
         "preserved_messages",
         "summarization_prefix",
         "tail_messages",
-        "source_message_count",
     )
 
     def __init__(
@@ -886,12 +877,10 @@ class LoopCompactionCut:
         preserved_messages: list[dict[str, Any]],
         summarization_prefix: list[dict[str, Any]],
         tail_messages: list[dict[str, Any]],
-        source_message_count: int,
     ) -> None:
         self.preserved_messages = preserved_messages
         self.summarization_prefix = summarization_prefix
         self.tail_messages = tail_messages
-        self.source_message_count = source_message_count
 
 
 def loop_task_message_index(
@@ -938,7 +927,6 @@ def select_loop_compaction_cut(
     messages: list[dict[str, Any]],
     *,
     preserved_count: int,
-    completed_rounds_to_keep: int = LOOP_COMPACTION_KEEP_ROUNDS,
 ) -> LoopCompactionCut | None:
     if not messages or has_orphan_tool_messages(messages):
         return None
@@ -971,10 +959,10 @@ def select_loop_compaction_cut(
             complete_round_starts.append(index)
             round_end_by_start[index] = end
 
-    if len(complete_round_starts) <= completed_rounds_to_keep:
+    if len(complete_round_starts) <= LOOP_COMPACTION_KEEP_ROUNDS:
         return None
 
-    keep_from = complete_round_starts[-completed_rounds_to_keep]
+    keep_from = complete_round_starts[-LOOP_COMPACTION_KEEP_ROUNDS]
     summarization_prefix = loop_messages[:keep_from]
     tail_messages = loop_messages[keep_from:]
     if not summarization_prefix or not tail_messages:
@@ -984,7 +972,6 @@ def select_loop_compaction_cut(
         preserved_messages=preserved_messages,
         summarization_prefix=summarization_prefix,
         tail_messages=tail_messages,
-        source_message_count=len(summarization_prefix),
     )
 
 
@@ -1017,11 +1004,6 @@ SUMMARY_PROMPT = (
     "Output only reusable continuity facts; do not mention this summarization task. Do not continue the conversation. "
     "Do not call tools. Do not ask follow-up questions."
 )
-
-
-def resolve_summary_prompt(summary_prompt: str | None = None) -> str:
-    text = str(summary_prompt or "").strip()
-    return text or SUMMARY_PROMPT
 
 
 def _xml_cdata(value: Any) -> str:

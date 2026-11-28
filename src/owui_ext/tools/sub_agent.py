@@ -1,7 +1,7 @@
 """
 title: Sub Agent
 author: skyzi000
-version: 0.6.15
+version: 0.6.16
 license: MIT
 required_open_webui_version: 0.9.6
 description: Run autonomous, tool-heavy tasks in a sub-agent and keep the main chat context clean.
@@ -45,7 +45,6 @@ from owui_ext.shared.agent_requests import (
     follow_core_session,
     strip_tool_request_keys,
 )
-from owui_ext.shared.async_utils import maybe_await
 from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, VALVE_TO_CATEGORY
 from owui_ext.shared.completion_response import format_chat_completion_error
 from owui_ext.shared.inlet_filters import (
@@ -67,7 +66,7 @@ from owui_ext.shared.loop_compaction import (
     estimate_with_anchor,
     extract_summary_text,
     render_compaction_envelope,
-    resolve_summary_prompt,
+    SUMMARY_PROMPT,
     resolve_tiktoken_encoder,
     response_usage,
     select_loop_compaction_cut,
@@ -116,7 +115,6 @@ from owui_ext.shared.skills import (
     extract_skill_manifest,
     extract_user_skill_tags,
     isolate_chat_context,
-    register_view_skill,
 )
 from owui_ext.shared.tool_servers import (
     build_direct_tools_dict,
@@ -290,7 +288,6 @@ class _LoopRunState:
         self.encoder_ready = encoder_ready
         self.compaction = compaction
         self.large_results = large_results
-        self.requested_mode = large_results.mode
         self.effective_mode = large_results.mode
         self.mode_fixed = False
         self.mode_error_logged = False
@@ -733,7 +730,7 @@ async def _build_summary_body(
     summary_model = run.compaction.summary_model.strip()
     summarized = [
         *snapshot_messages[:boundary],
-        {"role": "user", "content": resolve_summary_prompt()},
+        {"role": "user", "content": SUMMARY_PROMPT},
     ]
     if summary_model and run.summary_target is None:
         configured = request.app.state.MODELS.get(summary_model, {})
@@ -1001,15 +998,14 @@ async def run_sub_agent_loop(
     messages: List[dict],
     tools_dict: dict,
     max_iterations: int,
-    event_emitter: Optional[Callable] = None,
-    extra_params: Optional[dict] = None,
-    apply_inlet_filters: bool = True,
-    iteration_note_role: Literal["user", "system"] = "user",
-    compaction: Optional[LoopCompactionOptions] = None,
-    large_results: Optional[LargeToolResultOptions] = None,
-    filter_pipeline: Optional[dict] = None,
-    skills: list[str] = (),
-    status_truncate_chars: int = 0,
+    filter_pipeline: dict,
+    event_emitter: Optional[Callable],
+    extra_params: dict,
+    iteration_note_role: Literal["user", "system"],
+    compaction: LoopCompactionOptions,
+    large_results: LargeToolResultOptions,
+    skills: list[str],
+    status_truncate_chars: int,
 ) -> str:
     """Run the sub-agent tool loop until completion.
 
@@ -1022,7 +1018,7 @@ async def run_sub_agent_loop(
         max_iterations: Maximum number of tool call iterations
         event_emitter: Optional event emitter for status updates
         extra_params: Extra parameters for tool execution
-        apply_inlet_filters: Whether to apply inlet filters (outlet filters are never applied)
+        filter_pipeline: The resolved model route and filters for this loop
         iteration_note_role: Role for the per-iteration meta note ("user" keeps the
             leading system message intact; "system" appends an extra system message)
         skills: Skill tags and manifest inherited from the parent conversation
@@ -1030,60 +1026,33 @@ async def run_sub_agent_loop(
     Returns:
         Final text response from the sub-agent
     """
-    from open_webui.models.users import UserModel
-
-    if extra_params is None:
-        extra_params = {}
     generate_chat_completion = core_chat_completion(extra_params)
     tool_request = isolate_tool_request(extra_params.get("__request__"))
 
-    # Prepare user object
-    if isinstance(user, dict):
-        user_obj = UserModel(**user)
-    else:
-        user_obj = user
-
-    if filter_pipeline is None:
-        filter_pipeline = await resolve_model_filter_pipeline(
-            apply_inlet_filters,
-            request,
-            model_id,
-            extra_params.get("__metadata__", {}).get("filter_ids", []),
-            user_obj,
-            messages,
-        )
-
     custom_tools = await model_custom_tools(filter_pipeline)
-    compaction_options = compaction or LoopCompactionOptions()
-    large_result_options = large_results or LargeToolResultOptions()
     encoder: Any = None
-    if compaction_options.enabled or large_result_options.mode != "raw":
+    if compaction.enabled or large_results.mode != "raw":
         encoder, _encoding_name = await asyncio.to_thread(
             resolve_tiktoken_encoder, request
         )
     model_system_prompt: str | None = None
-    if compaction_options.enabled and encoder is not None:
+    if compaction.enabled and encoder is not None:
         from open_webui.models.models import Models
 
-        lookup_id = (
-            filter_pipeline["model_id"]
-            if isinstance(filter_pipeline, dict)
-            else model_id
-        )
-        resolved_model = await Models.get_model_by_id(lookup_id)
+        resolved_model = await Models.get_model_by_id(filter_pipeline["model_id"])
         if resolved_model is not None:
             system_prompt = resolved_model.params.model_dump().get("system")
             if isinstance(system_prompt, str) and system_prompt:
                 model_system_prompt = system_prompt
-    if encoder is None and compaction_options.enabled:
+    if encoder is None and compaction.enabled:
         log.warning(
             "Sub-agent context compaction could not resolve a tiktoken encoder; "
             "compaction will not trigger for this loop"
         )
     filter_identity = list(extra_params.get("__metadata__", {}).get("filter_ids") or [])
     run = _LoopRunState(
-        compaction=compaction_options,
-        large_results=large_result_options,
+        compaction=compaction,
+        large_results=large_results,
         encoder=encoder,
         encoder_ready=encoder is not None,
         filter_identity=filter_identity,
@@ -1092,7 +1061,7 @@ async def run_sub_agent_loop(
 
     loop_tools_dict = dict(tools_dict)
     always_loaded: tuple[str, ...] = ()
-    if large_result_options.mode == "ref_exec":
+    if large_results.mode == "ref_exec":
         if REF_EXEC_TOOL_NAME in tools_dict:
             run.effective_mode = "raw"
             run.mode_error_logged = True
@@ -1104,7 +1073,7 @@ async def run_sub_agent_loop(
         else:
             reader = build_ref_reader(
                 run.store,
-                threshold_tokens=large_result_options.threshold_tokens,
+                threshold_tokens=large_results.threshold_tokens,
                 encoder=encoder,
             )
             loop_tools_dict[REF_EXEC_TOOL_NAME] = {
@@ -1185,7 +1154,7 @@ async def run_sub_agent_loop(
                     current_messages=current_messages,
                     volatile_tokens=volatile_tokens,
                     metadata=send_metadata,
-                    user_obj=user_obj,
+                    user_obj=user,
                 )
             except RefProjectionError:
                 raise
@@ -1198,7 +1167,7 @@ async def run_sub_agent_loop(
                         run,
                         generate_chat_completion=generate_chat_completion,
                         request=request,
-                        user_obj=user_obj,
+                        user_obj=user,
                         model_id=model_id,
                         current_messages=current_messages,
                         event_emitter=event_emitter,
@@ -1212,7 +1181,7 @@ async def run_sub_agent_loop(
                 run,
                 generate_chat_completion=generate_chat_completion,
                 request=request,
-                user_obj=user_obj,
+                user_obj=user,
                 model_id=model_id,
                 agent_requests=agent_requests,
                 filter_pipeline=filter_pipeline,
@@ -1438,7 +1407,7 @@ async def run_sub_agent_loop(
                 current_messages=current_messages,
                 volatile_tokens=volatile_tokens,
                 metadata=final_metadata,
-                user_obj=user_obj,
+                user_obj=user,
             )
         except RefProjectionError:
             raise
@@ -1451,7 +1420,7 @@ async def run_sub_agent_loop(
                     run,
                     generate_chat_completion=generate_chat_completion,
                     request=request,
-                    user_obj=user_obj,
+                    user_obj=user,
                     model_id=model_id,
                     current_messages=current_messages,
                     event_emitter=event_emitter,
@@ -1463,7 +1432,7 @@ async def run_sub_agent_loop(
     final_request = dict(
         generate_chat_completion=generate_chat_completion,
         request=request,
-        user_obj=user_obj,
+        user_obj=user,
         model_id=model_id,
         agent_requests=agent_requests,
         filter_pipeline=filter_pipeline,
@@ -1609,7 +1578,6 @@ async def load_sub_agent_tools(
         extra_params=extra_params,
         tool_id_list=tool_id_list,
         excluded_tool_ids=excluded,
-        include_terminal_agents_md=True,
         resolved_terminal_id=terminal_id,
         resolved_direct_tool_servers=direct_tool_servers,
     )
@@ -2019,9 +1987,6 @@ RESPONSE REQUIREMENTS:
                 self_tool_id=__id__,
             )
 
-            if skill_manifest and self.valves.ENABLE_SKILLS_TOOLS:
-                await register_view_skill(tools_dict, __request__, common_extra_params)
-
             parent_skills: list[str] = []
             if self.valves.ENABLE_SKILLS_TOOLS:
                 if user_skill_tags:
@@ -2058,7 +2023,6 @@ RESPONSE REQUIREMENTS:
                     max_iterations=self.valves.MAX_ITERATIONS,
                     event_emitter=__event_emitter__,
                     extra_params=common_extra_params,
-                    apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
                     filter_pipeline=filter_pipeline,
                     skills=parent_skills,
                     iteration_note_role=self.valves.ITERATION_NOTE_ROLE,
@@ -2247,11 +2211,8 @@ RESPONSE REQUIREMENTS:
                 extra_params=loader_extra_params,
                 self_tool_id=__id__,
             )
-            # Record live clients before skill setup can fail or be cancelled.
             if mcp_clients:
                 all_mcp_clients.append(mcp_clients)
-            if skill_manifest and self.valves.ENABLE_SKILLS_TOOLS:
-                await register_view_skill(tools_dict, __request__, loader_extra_params)
             cached = (tools_dict, loader_extra_params)
             tools_cache[effective_model_id] = cached
             return cached
@@ -2343,7 +2304,6 @@ RESPONSE REQUIREMENTS:
                         max_iterations=self.valves.MAX_ITERATIONS,
                         event_emitter=indexed_event_emitter if __event_emitter__ else None,
                         extra_params=extra_params,
-                        apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
                         filter_pipeline=filter_pipeline,
                         skills=parent_skills,
                         iteration_note_role=self.valves.ITERATION_NOTE_ROLE,

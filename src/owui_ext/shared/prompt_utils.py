@@ -17,7 +17,7 @@ def merge_prompt_sections(*sections: Optional[str]) -> str:
     return "\n\n".join(merged_sections)
 
 
-def truncate_text(value: str, limit: int = 200) -> str:
+def truncate_text(value: str, limit: int) -> str:
     if not value:
         return ""
     if len(value) <= limit:
@@ -119,8 +119,8 @@ def build_agent_tools_param(
 async def apply_agent_tool_search(
     tools_dict: dict,
     extra_params: dict,
-    always_loaded: Iterable[str] = (),
-    extra_tools: Iterable[dict] = (),
+    always_loaded: Iterable[str],
+    extra_tools: Iterable[dict],
 ) -> tuple[dict, dict, set]:
     """Apply Core's Tool Search to one agent loop.
 
@@ -135,9 +135,7 @@ async def apply_agent_tool_search(
 
     kept = {name: tools_dict[name] for name in always_loaded if name in tools_dict}
     loop_tools = {name: tool for name, tool in tools_dict.items() if name not in kept}
-    metadata = extra_params.get("__metadata__")
-    if not isinstance(metadata, dict):
-        metadata = {}
+    metadata = extra_params["__metadata__"]
     form_data: dict = {"messages": []}
     parameters = inspect.signature(apply_tool_search).parameters
     if "extra_tools" in parameters:

@@ -368,20 +368,11 @@ def mcp_access_helper_signature_error(
             f"connection/server_connection. Got: {sig}"
         )
 
-    unsupported_required_params = []
-    if len(positional_params) >= 3:
-        third_param = positional_params[2]
-        if (
-            third_param.default is inspect.Signature.empty
-            and third_param.name != "user_group_ids"
-        ):
-            unsupported_required_params.append(third_param.name)
-
-    unsupported_required_params.extend(
+    unsupported_required_params = [
         param.name
-        for param in positional_params[3:]
+        for param in positional_params[2:]
         if param.default is inspect.Signature.empty
-    )
+    ]
     unsupported_required_params.extend(
         param.name
         for param in sig.parameters.values()
@@ -391,8 +382,7 @@ def mcp_access_helper_signature_error(
     if unsupported_required_params:
         return (
             f"{module_path}.{function_name} signature has changed. "
-            "Extensions can only call it as (user, connection) or "
-            "(user, connection, None), so it must not add unsupported required "
+            "Extensions can only call it as (user, connection), so it must not add unsupported required "
             f"parameters. Got unsupported required parameters: {unsupported_required_params}. "
             f"Full signature: {sig}"
         )
@@ -1243,15 +1233,25 @@ class TestFilterCompatibility:
             state=SimpleNamespace(),
         )
 
+        messages = [{"role": "user", "content": "work"}]
+        resolved_pipeline = await sub_agent.resolve_model_filter_pipeline(
+            True, request, "nested", ["initial-filter"], user, messages
+        )
         result = await sub_agent.run_sub_agent_loop(
             request=request,
             user=user,
             model_id="nested",
-            messages=[{"role": "user", "content": "work"}],
+            messages=messages,
             tools_dict={"noop": {"spec": {"name": "noop"}}},
             max_iterations=2,
             extra_params={"__metadata__": {"filter_ids": ["initial-filter"]}},
-            apply_inlet_filters=True,
+            filter_pipeline=resolved_pipeline,
+            event_emitter=None,
+            iteration_note_role="user",
+            compaction=sub_agent.LoopCompactionOptions(),
+            large_results=sub_agent.LargeToolResultOptions(),
+            skills=(),
+            status_truncate_chars=0,
         )
 
         assert result == "done"
@@ -1990,9 +1990,6 @@ class TestMCPToolServerAccessCompatibility:
         def legacy_helper(user, server_connection, user_group_ids=None):
             return True
 
-        def required_group_helper(user, connection, user_group_ids):
-            return True
-
         assert (
             mcp_access_helper_signature_error(
                 "test.module",
@@ -2006,14 +2003,6 @@ class TestMCPToolServerAccessCompatibility:
                 "test.module",
                 "has_tool_server_access",
                 legacy_helper,
-            )
-            is None
-        )
-        assert (
-            mcp_access_helper_signature_error(
-                "test.module",
-                "has_connection_access",
-                required_group_helper,
             )
             is None
         )
@@ -2037,6 +2026,9 @@ class TestMCPToolServerAccessCompatibility:
 
     def test_mcp_connection_access_helper_signature_check_rejects_extra_required_args(self):
         """Verify helpers do not require arguments our resolver cannot pass."""
+        def required_group_helper(user, connection, user_group_ids):
+            return True
+
         def renamed_third_arg_helper(user, connection, access_scope):
             return True
 
@@ -2046,6 +2038,11 @@ class TestMCPToolServerAccessCompatibility:
         def required_keyword_helper(user, connection, *, access_scope):
             return True
 
+        group_error = mcp_access_helper_signature_error(
+            "test.module",
+            "has_connection_access",
+            required_group_helper,
+        )
         third_arg_error = mcp_access_helper_signature_error(
             "test.module",
             "has_connection_access",
@@ -2062,6 +2059,8 @@ class TestMCPToolServerAccessCompatibility:
             required_keyword_helper,
         )
 
+        assert group_error is not None
+        assert "unsupported required parameters" in group_error
         assert third_arg_error is not None
         assert "unsupported required parameters" in third_arg_error
         assert positional_error is not None

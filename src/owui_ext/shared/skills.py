@@ -11,9 +11,7 @@ parent conversation's system messages:
 
 The plugins that spawn agent loops
 need to read both shapes out of ``__messages__`` so the spawned agent
-inherits the parent's skill context. Before Core v0.12.0 they also need
-to register ``view_skill`` manually in their own ``tools_dict`` because
-``get_builtin_tools`` only returns it to the core middleware.
+inherits the parent's skill context. On Core 0.8.x, which lists skills without IDs, they register ``view_skill`` themselves.
 
 Lives in its own shared dep (rather than ``shared.tool_servers`` or a
 larger generic module) so plugins that don't use skills don't include
@@ -321,7 +319,7 @@ async def _add_hidden_skills(
         return None
     metadata = extra_params.get("__metadata__") or {}
     # view_skill records the version it loaded in the chat_context its read_skill_file reads later.
-    bound = {"__metadata__": metadata, **({"__request__": request} if request is not None else {})}
+    bound = {"__metadata__": metadata, "__request__": request}
     view_skill = {**view_skill, "callable": await get_updated_tool_function(view_skill["callable"], bound)}
     mentioned = set((metadata.get("chat_context") or {}).get("mentioned_skill_ids") or [])
     activated = (

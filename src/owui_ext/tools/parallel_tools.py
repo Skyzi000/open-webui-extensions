@@ -1,7 +1,7 @@
 """
 title: Parallel Tools
 author: skyzi000
-version: 0.2.16
+version: 0.2.17
 license: MIT
 required_open_webui_version: 0.11.0
 description: Execute multiple independent tool calls in parallel for faster results.
@@ -26,7 +26,6 @@ from typing import Any, Callable, List, Optional
 from fastapi import Request
 from pydantic import BaseModel, Field
 
-from owui_ext.shared.async_utils import maybe_await
 from owui_ext.shared.tool_execution import (
     CITATION_TOOLS,
     attach_displayed_upload,
@@ -240,7 +239,7 @@ async def execute_single_tool(
             # Update function with current messages/files context
             from open_webui.utils.tools import get_updated_tool_function
 
-            tool_function = await maybe_await(get_updated_tool_function(
+            tool_function = await get_updated_tool_function(
                 function=tool_function,
                 extra_params={
                     "__messages__": extra_params.get("__messages__", []),
@@ -252,7 +251,7 @@ async def execute_single_tool(
                     "__metadata__": extra_params.get("__metadata__"),
                     "__request__": extra_params.get("__request__"),
                 },
-            ))
+            )
 
             result = await tool_function(**filtered_args)
 
@@ -271,7 +270,7 @@ async def execute_single_tool(
             tool_result=result,
             direct_tool=direct_tool,
             request=extra_params.get("__request__"),
-            metadata=extra_params.get("__metadata__"),
+            metadata=extra_params["__metadata__"],
             user=extra_params.get("__user__"),
         )
         tool_result_images = []
@@ -293,12 +292,6 @@ async def execute_single_tool(
             tool_result=result,
             event_emitter=event_emitter,
         )
-        defer_artifact_events = bool(extra_params.get("__defer_artifact_events__", False))
-        if event_emitter and tool_result_files and not defer_artifact_events:
-            await event_emitter({"type": "files", "data": {"files": tool_result_files}})
-        if event_emitter and tool_result_embeds and not defer_artifact_events:
-            await event_emitter({"type": "embeds", "data": {"embeds": tool_result_embeds}})
-
         # Try to parse JSON string results to avoid double-encoding
         if isinstance(result, str):
             try:
@@ -339,13 +332,7 @@ async def execute_single_tool(
             **({"citation_context": citation_context} if citation_context is not None else {}),
             **({"images": tool_result_images} if tool_result_images else {}),
             **({"files": tool_result_files} if tool_result_files else {}),
-            **(
-                {
-                    "embeds": tool_result_embeds
-                }
-                if tool_result_embeds and (not event_emitter or defer_artifact_events)
-                else {}
-            ),
+            **({"embeds": tool_result_embeds} if tool_result_embeds else {}),
         }
 
     except Exception as e:
@@ -573,7 +560,6 @@ class Tools:
         exec_extra_params = {
             **extra_params,
             "__messages__": __messages__ or [],
-            "__defer_artifact_events__": True,
         }
 
         calls = expand_call_tool_batches(calls, tools_dict)

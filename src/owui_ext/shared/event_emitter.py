@@ -4,14 +4,14 @@ from typing import Any, Callable, Optional
 
 
 class EventEmitter:
-    def __init__(self, event_emitter: Optional[Callable[[dict], Any]] = None):
+    def __init__(self, event_emitter: Optional[Callable[[dict], Any]]):
         self.event_emitter = event_emitter
 
     async def emit(
         self,
-        description: str = "Unknown state",
-        status: str = "in_progress",
-        done: bool = False,
+        description: str,
+        status: str,
+        done: bool,
     ) -> None:
         if self.event_emitter:
             await self.event_emitter(

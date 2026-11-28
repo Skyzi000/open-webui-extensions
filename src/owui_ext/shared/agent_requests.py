@@ -206,7 +206,7 @@ class AgentRequests:
         self,
         tools_dict: dict,
         extra_params: dict,
-        custom_tools: list = (),
+        custom_tools: list,
         always_loaded=(),
         *,
         display_labels: bool = False,
@@ -231,7 +231,7 @@ class AgentRequests:
     def tools_param(self) -> list | None:
         return self.base.get("tools")
 
-    async def prepare(self, filter_pipeline, request, form_data: dict, skills: list[str] = ()) -> list:
+    async def prepare(self, filter_pipeline, request, form_data: dict, skills: list[str]) -> list:
         """Run the loop's inlet filters once, add the parent's *skills*, and return the messages the loop starts from."""
         import copy
 

@@ -22,12 +22,9 @@ behaviorally important detail: ``llm_review`` preserves duplicates intentionally
 same model). Each plugin keeps its own version.
 """
 
-import logging
 from typing import Any
 
 from fastapi import Request
-
-_models_log = logging.getLogger("owui_ext.shared.models")
 
 
 async def _models_maybe_await(value: Any) -> Any:

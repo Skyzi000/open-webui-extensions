@@ -1,7 +1,7 @@
 """
 title: Parallel Tools
 author: skyzi000
-version: 0.2.16
+version: 0.2.17
 license: MIT
 required_open_webui_version: 0.11.0
 description: Execute multiple independent tool calls in parallel for faster results.
@@ -30,12 +30,6 @@ import logging
 from typing import Any, Callable, List, Optional
 from fastapi import Request
 from pydantic import BaseModel, Field
-
-# --- inlined from src/owui_ext/shared/async_utils.py (owui_ext.shared.async_utils) ---
-async def maybe_await(value):
-    if hasattr(value, "__await__"):
-        return await value
-    return value
 
 # --- inlined from src/owui_ext/shared/tool_execution.py (owui_ext.shared.tool_execution) ---
 import ast
@@ -91,7 +85,7 @@ def _well_formed_calls(tool_calls: Any) -> bool:
     )
 
 
-def take_tool_calls(choice: dict, form_data: dict, state: Optional[ToolCallState]) -> tuple[Any, Any]:
+def take_tool_calls(choice: dict, form_data: dict, state: ToolCallState) -> tuple[Any, Any]:
     """Return a response's text and tool calls the way Core's tool loop takes them.
 
     Core recovers calls a model wrote as its whole text, splits arguments holding several
@@ -101,7 +95,7 @@ def take_tool_calls(choice: dict, form_data: dict, state: Optional[ToolCallState
     content = message.get("content", "")
     tool_calls = message.get("tool_calls", [])
     calling = _core_tool_calling()
-    if calling is None or state is None:
+    if calling is None:
         return content, tool_calls
     incomplete = choice.get("finish_reason") in _INCOMPLETE_FINISH_REASONS
     state.round_error = calling.INCOMPLETE_CALL_ERROR if incomplete and tool_calls else None
@@ -124,9 +118,9 @@ def take_tool_calls(choice: dict, form_data: dict, state: Optional[ToolCallState
     return ("", recovered) if recovered else (content, tool_calls)
 
 
-def final_answer_instruction(state: Optional[ToolCallState], at_iteration_limit: str) -> str:
+def final_answer_instruction(state: ToolCallState, at_iteration_limit: str) -> str:
     """The instruction for a loop's last request: Core's when its tool loop stopped tool use, else *at_iteration_limit*."""
-    if state is None or not state.stop_reason:
+    if not state.stop_reason:
         return at_iteration_limit
     from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT
 
@@ -400,14 +394,8 @@ def _normalize_user(user: Any) -> Any:
 def _core_tool_result_processor() -> Callable:
     global _core_process_tool_result
     if _core_process_tool_result is None:
-        try:
-            from open_webui.utils.middleware import process_tool_result as fn
-        except ImportError as exc:
-            raise RuntimeError(
-                "Open WebUI process_tool_result helper is required"
-            ) from exc
-        if not callable(fn):
-            raise RuntimeError("Open WebUI process_tool_result helper is not callable")
+        from open_webui.utils.middleware import process_tool_result as fn
+
         _core_process_tool_result = fn
     return _core_process_tool_result
 
@@ -421,13 +409,13 @@ def core_runs_direct_tools() -> bool:
 
 async def process_tool_result(
     *,
-    tool_function_name: str = "tool",
+    tool_function_name: str,
     tool_type: str,
     tool_result: Any,
-    direct_tool: bool = False,
-    request: Optional[Request] = None,
-    metadata: Optional[dict] = None,
-    user: Any = None,
+    direct_tool: bool,
+    request: Optional[Request],
+    metadata: dict,
+    user: Any,
 ) -> tuple[Any, list, list]:
     """Process tool result into (payload, files, embeds) using core."""
     return await _maybe_await(
@@ -437,14 +425,14 @@ async def process_tool_result(
             tool_result,
             tool_type,
             **({"direct_tool": direct_tool} if core_runs_direct_tools() else {}),
-            metadata=metadata if isinstance(metadata, dict) else {},
+            metadata=metadata,
             user=_normalize_user(user),
         )
     )
 
 
 async def split_tool_result_files(
-    files: list, user: Any = None, fetch_url_images: bool = True
+    files: list, user: Any, fetch_url_images: bool = True
 ) -> tuple[list[str], list]:
     """Match native Core: data images go to the model, URL images to both, other files to display."""
     images = []
@@ -813,16 +801,14 @@ def tool_call_labels(tool: Optional[dict], arguments: Any) -> Optional[dict]:
     return item.get("display_labels")
 
 
-def tool_call_failed(state: Optional[ToolCallState], recorded_before: int, content: Any) -> bool:
+def tool_call_failed(state: ToolCallState, recorded_before: int, content: Any) -> bool:
     """Whether Core shows a finished call as failed: a call it recorded failed, or a result reading as an error."""
-    recorded = state.history[recorded_before:] if state is not None else []
+    recorded = state.history[recorded_before:]
     return any(item.get("status") == "failed" for item in recorded) or _is_tool_result_error(content)
 
 
-def _record_call(state: Optional[ToolCallState], item: dict) -> Optional[str]:
+def _record_call(state: ToolCallState, item: dict) -> Optional[str]:
     """Record a call of this response and return Core's error when it repeats failed ones, stopping tool use."""
-    if state is None:
-        return None
     calling = _core_tool_calling()
     blocked = calling.tool_repetition_error(item, state.history) if calling is not None else None
     if blocked:
@@ -831,7 +817,7 @@ def _record_call(state: Optional[ToolCallState], item: dict) -> Optional[str]:
     return blocked
 
 
-def _record_failed_call(state: Optional[ToolCallState], function: dict) -> None:
+def _record_failed_call(state: ToolCallState, function: dict) -> None:
     """Record a call that failed before it ran."""
     _record_call(
         state, {"name": function.get("name", ""), "arguments": function.get("arguments", "{}"), "status": "failed"}
@@ -843,7 +829,8 @@ async def execute_tool_call(
     tools_dict: dict,
     extra_params: dict,
     event_emitter: Optional[Callable] = None,
-    state: Optional[ToolCallState] = None,
+    *,
+    state: ToolCallState,
     stop_after: frozenset = frozenset(),
 ) -> dict:
     """Execute a model's tool call and return ``{tool_call_id, content}``.
@@ -879,10 +866,10 @@ async def _execute_model_call(
     tools_dict: dict,
     extra_params: dict,
     event_emitter: Optional[Callable],
-    state: Optional[ToolCallState],
+    state: ToolCallState,
     stop_after: frozenset,
 ) -> dict:
-    if state is not None and state.round_error:
+    if state.round_error:
         state.stop_reason = state.stop_reason or state.round_error
         _record_failed_call(state, tool_call["function"])
         return {"tool_call_id": tool_call_id, "content": state.round_error}
@@ -925,7 +912,7 @@ async def _execute_single_call(
     tools_dict: dict,
     extra_params: dict,
     event_emitter: Optional[Callable],
-    state: Optional[ToolCallState],
+    state: ToolCallState,
 ) -> dict:
     tool_call, error = resolve_call_tool(tool_call, tools_dict)
     if error:
@@ -998,9 +985,9 @@ async def _execute_single_call(
                     item["status"] = "failed"
                 return {"tool_call_id": tool_call_id, "content": error, "status": "failed"}
         direct_tool = bool(tool.get("direct", False))
-        metadata = extra_params.get("__metadata__")
+        metadata = extra_params["__metadata__"]
         core_metadata = getattr(extra_params.get("__event_call__"), "core_metadata", None)
-        if isinstance(metadata, dict) and isinstance(core_metadata, dict) and "session_id" in metadata:
+        if isinstance(core_metadata, dict) and "session_id" in metadata:
             metadata["session_id"] = core_metadata.get("session_id")
 
         try:
@@ -1027,12 +1014,7 @@ async def _execute_single_call(
 
                 call_params = {
                     "__messages__": extra_params.get("__messages__", []),
-                    "__files__": (
-                        metadata.get("files")
-                        if isinstance(metadata, dict)
-                        else extra_params.get("__files__")
-                    )
-                    or [],
+                    "__files__": metadata.get("files") or [],
                     "__event_emitter__": mark_saved_image_files(
                         extra_params.get("__event_emitter__"), tool, tool_function_name
                     ),
@@ -1040,8 +1022,7 @@ async def _execute_single_call(
                 }
                 # Loaded tools are shared by agents, while Core binds each
                 # chat's own metadata to its tools.
-                if isinstance(metadata, dict):
-                    call_params["__metadata__"] = metadata
+                call_params["__metadata__"] = metadata
                 if extra_params.get("__request__") is not None:
                     call_params["__request__"] = extra_params["__request__"]
                 tool_function = await _maybe_await(get_updated_tool_function(
@@ -1065,7 +1046,7 @@ async def _execute_single_call(
                 tool_result=tool_result,
                 direct_tool=direct_tool,
                 request=extra_params.get("__request__"),
-                metadata=extra_params.get("__metadata__"),
+                metadata=metadata,
                 user=extra_params.get("__user__"),
             )
             tool_result_images, tool_result_files = await split_tool_result_files(
@@ -1134,10 +1115,10 @@ async def _call_allowed(
     params: dict,
     call_id: Any,
     extra_params: dict,
-    state: Optional[ToolCallState],
+    state: ToolCallState,
 ) -> bool:
     """Judge an agent's call by the chat's tool approval mode, as Core 0.13.1+ judges the child of a delegated task."""
-    if item is None or state is None or not state.review_approval or item["name"] in state.own_tools:
+    if item is None or not state.review_approval or item["name"] in state.own_tools:
         return True
     from open_webui.utils.tool_permissions import requires_tool_approval
 
@@ -1445,7 +1426,7 @@ async def execute_single_tool(
             # Update function with current messages/files context
             from open_webui.utils.tools import get_updated_tool_function
 
-            tool_function = await maybe_await(get_updated_tool_function(
+            tool_function = await get_updated_tool_function(
                 function=tool_function,
                 extra_params={
                     "__messages__": extra_params.get("__messages__", []),
@@ -1457,7 +1438,7 @@ async def execute_single_tool(
                     "__metadata__": extra_params.get("__metadata__"),
                     "__request__": extra_params.get("__request__"),
                 },
-            ))
+            )
 
             result = await tool_function(**filtered_args)
 
@@ -1476,7 +1457,7 @@ async def execute_single_tool(
             tool_result=result,
             direct_tool=direct_tool,
             request=extra_params.get("__request__"),
-            metadata=extra_params.get("__metadata__"),
+            metadata=extra_params["__metadata__"],
             user=extra_params.get("__user__"),
         )
         tool_result_images = []
@@ -1498,12 +1479,6 @@ async def execute_single_tool(
             tool_result=result,
             event_emitter=event_emitter,
         )
-        defer_artifact_events = bool(extra_params.get("__defer_artifact_events__", False))
-        if event_emitter and tool_result_files and not defer_artifact_events:
-            await event_emitter({"type": "files", "data": {"files": tool_result_files}})
-        if event_emitter and tool_result_embeds and not defer_artifact_events:
-            await event_emitter({"type": "embeds", "data": {"embeds": tool_result_embeds}})
-
         # Try to parse JSON string results to avoid double-encoding
         if isinstance(result, str):
             try:
@@ -1544,13 +1519,7 @@ async def execute_single_tool(
             **({"citation_context": citation_context} if citation_context is not None else {}),
             **({"images": tool_result_images} if tool_result_images else {}),
             **({"files": tool_result_files} if tool_result_files else {}),
-            **(
-                {
-                    "embeds": tool_result_embeds
-                }
-                if tool_result_embeds and (not event_emitter or defer_artifact_events)
-                else {}
-            ),
+            **({"embeds": tool_result_embeds} if tool_result_embeds else {}),
         }
 
     except Exception as e:
@@ -1778,7 +1747,6 @@ class Tools:
         exec_extra_params = {
             **extra_params,
             "__messages__": __messages__ or [],
-            "__defer_artifact_events__": True,
         }
 
         calls = expand_call_tool_batches(calls, tools_dict)

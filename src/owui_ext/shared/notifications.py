@@ -12,8 +12,6 @@ async def emit_notification(
     """Emit a frontend notification toast when the current chat supports it."""
     if not callable(event_emitter):
         return
-    if not isinstance(content, str) or not content.strip():
-        return
     try:
         await event_emitter(
             {

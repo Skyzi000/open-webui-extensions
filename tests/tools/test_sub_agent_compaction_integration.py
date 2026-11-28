@@ -143,23 +143,30 @@ def _options(**kwargs):
 
 
 async def _run(monkeypatch, harness, *, tools_dict=None, messages=None, **kwargs):
+    from open_webui.models.users import UserModel
+
     _install(monkeypatch, harness)
     compaction, large = _options(**kwargs)
+    request, user = _FakeRequest(), UserModel(id="u1", role="user")
+    messages = messages or [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+    ]
     return await sub_agent.run_sub_agent_loop(
-        request=_FakeRequest(),
-        user={"id": "u1", "role": "user"},
+        request=request,
+        user=user,
         model_id="m",
-        messages=messages
-        or [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "task"},
-        ],
+        messages=messages,
         tools_dict=tools_dict or {},
         max_iterations=kwargs.get("max_iterations", 10),
         event_emitter=harness.emitter,
-        apply_inlet_filters=False,
+        filter_pipeline=await sub_agent.resolve_model_filter_pipeline(False, request, "m", [], user, messages),
         compaction=compaction,
         large_results=large,
+        extra_params={},
+        iteration_note_role="user",
+        skills=(),
+        status_truncate_chars=0,
     )
 
 
@@ -400,21 +407,28 @@ async def test_parallel_loops_do_not_share_state(monkeypatch):
         harnesses.append(harness)
 
     async def run_one(harness, name):
-        _install(monkeypatch, harness)
+        from open_webui.models.users import UserModel
+
         compaction, large = _options(mode="ref_exec", large_threshold=200)
+        request, user = _FakeRequest(), UserModel(id="u1", role="user")
+        messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": f"task {name}"}]
+        pipeline = await sub_agent.resolve_model_filter_pipeline(False, request, "m", [], user, messages)
+        _install(monkeypatch, harness)
         return await sub_agent.run_sub_agent_loop(
-            request=_FakeRequest(),
-            user={"id": "u1", "role": "user"},
+            request=request,
+            user=user,
             model_id="m",
-            messages=[
-                {"role": "system", "content": "sys"},
-                {"role": "user", "content": f"task {name}"},
-            ],
+            messages=messages,
             tools_dict=shared_tools,
             max_iterations=5,
-            apply_inlet_filters=False,
+            filter_pipeline=pipeline,
             compaction=compaction,
             large_results=large,
+            extra_params={},
+            event_emitter=None,
+            iteration_note_role="user",
+            skills=(),
+            status_truncate_chars=0,
         )
 
     results = await _asyncio.gather(run_one(harnesses[0], "tool_a"), run_one(harnesses[1], "tool_b"))
@@ -1503,20 +1517,23 @@ async def test_full_estimate_counts_model_system_prompt_after_variable_expansion
     _install(monkeypatch, harness)
     compaction, large = _options(mode="raw", threshold=1_500)
 
+    request, user = _ArenaRequest(), _FakeUser()
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
     result = await sub_agent.run_sub_agent_loop(
-        request=_ArenaRequest(),
-        user=_FakeUser(),
+        request=request,
+        user=user,
         model_id="arena-parent",
-        messages=[
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "task"},
-        ],
+        messages=messages,
         tools_dict=tools,
         max_iterations=10,
         event_emitter=harness.emitter,
-        apply_inlet_filters=True,
+        filter_pipeline=await sub_agent.resolve_model_filter_pipeline(True, request, "arena-parent", [], user, messages),
         compaction=compaction,
         large_results=large,
+        extra_params={},
+        iteration_note_role="user",
+        skills=(),
+        status_truncate_chars=0,
     )
 
     assert result == "done"

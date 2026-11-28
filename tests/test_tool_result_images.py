@@ -1,5 +1,6 @@
 """Exercise generated agent loops with real Core result/provider conversion."""
 
+import asyncio
 import copy
 import importlib
 import json
@@ -58,6 +59,7 @@ async def test_images_reach_next_and_final_provider_requests(monkeypatch, module
         monkeypatch.setattr(module, "_core_process_tool_result", AsyncMock(side_effect=[
             ("", [{"type": "image", "url": IMAGE}], []),
             ("text result", [], []),
+            ("submitted", [], []),
         ]))
     sent = []
 
@@ -68,6 +70,11 @@ async def test_images_reach_next_and_final_provider_requests(monkeypatch, module
                 {"type": "function_call", "call_id": name, "name": name, "arguments": "{}"}
                 for name in ("screenshot", "text")
             ]})
+        if module_name == "llm_review":
+            return {"choices": [{"message": {"content": "done", "tool_calls": [{
+                "id": "submit", "type": "function",
+                "function": {"name": "submit_draft", "arguments": '{"draft":"done"}'},
+            }]}}]}
         return {"choices": [{"message": {"content": "done"}}]}
 
     monkeypatch.setattr(chat, "generate_chat_completion", complete)
@@ -78,16 +85,26 @@ async def test_images_reach_next_and_final_provider_requests(monkeypatch, module
     async def emit(event):
         events.append(event)
 
+    messages = [{"role": "user", "content": "Inspect the screenshot"}]
+    filter_pipeline = await module.resolve_model_filter_pipeline(False, request, "model", [], user, messages)
     kwargs = dict(
         request=request, user=user, model_id="model", tools_dict=image_tools(),
-        messages=[{"role": "user", "content": "Inspect the screenshot"}],
-        max_iterations=max_iterations, apply_inlet_filters=False, event_emitter=emit,
+        messages=messages, filter_pipeline=filter_pipeline,
+        max_iterations=max_iterations, event_emitter=emit, skills=(),
         extra_params={"__request__": request, "__user__": user.model_dump(), "__metadata__": {}},
     )
     if module_name == "sub_agent":
-        result = await module.run_sub_agent_loop(**kwargs)
+        result = await module.run_sub_agent_loop(
+            **kwargs, iteration_note_role="user", status_truncate_chars=0,
+            compaction=module.LoopCompactionOptions(), large_results=module.LargeToolResultOptions(),
+        )
+    elif module_name == "llm_review":
+        kwargs["tools_dict"]["submit_draft"] = module.make_submission_tool(
+            spec=module.build_submit_draft_spec(phase="compose", include_sources=False), capture={},
+        )
+        result = await module.run_agent_loop(**kwargs, agent_name="image agent", submission_tool_names={"submit_draft"})
     else:
-        result = await module.run_agent_loop(**kwargs, agent_name="image agent")
+        result = await module.run_agent_loop(**kwargs, agent_name="image agent", status_truncate_chars=0)
     assert result == "done"
     assert len(sent) == 2
     messages = sent[1]["messages"]
@@ -210,7 +227,7 @@ async def test_parallel_keeps_json_image_text_out_of_outer_core_extraction(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("executor", ["shared", "parallel_single", "parallel_batch"])
+@pytest.mark.parametrize("executor", ["shared", "parallel_batch"])
 @pytest.mark.parametrize("with_emitter", [True, False])
 @pytest.mark.parametrize("core_version, model_sees_saved_image", [("0.11.4", False), ("0.12.0", True)])
 async def test_mcp_saved_images_reach_the_model_from_core_0_12(
@@ -255,9 +272,8 @@ async def test_mcp_saved_images_reach_the_model_from_core_0_12(
     if executor == "shared":
         result = await sub_agent.execute_tool_call(
             {"id": "call", "function": {"name": "screenshot", "arguments": "{}"}}, tools, extra, event_emitter=emitter,
+            state=sub_agent.ToolCallState(),
         )
-    elif executor == "parallel_single":
-        result = await parallel_tools.execute_single_tool("screenshot", {}, tools, extra, event_emitter=emitter)
     else:
         payload = await parallel_tools.Tools().run_tools_parallel(
             [parallel_tools.ToolCallItem(name="screenshot")], __request__=extra["__request__"], __user__=extra["__user__"],
@@ -303,6 +319,44 @@ async def test_older_core_keeps_images_on_existing_files_path(monkeypatch, extra
     assert files == [{"type": "image", "url": IMAGE}]
 
 
+@pytest.mark.parametrize("with_emitter", [True, False])
+async def test_parallel_delivers_artifacts_once_in_call_order(monkeypatch, with_emitter):
+    import parallel_tools
+
+    names = ("screenshot", "text")
+    files = [{"type": "audio", "url": f"/{index}.wav"} for index in range(2)]
+    embeds = [f"<p>{index}</p>" for index in range(2)]
+    second_finished = asyncio.Event()
+
+    async def process(_request, tool_name, *_args, **_kwargs):
+        index = names.index(tool_name)
+        if index == 0:
+            await asyncio.wait_for(second_finished.wait(), timeout=5)
+        else:
+            asyncio.current_task().add_done_callback(lambda _: second_finished.set())
+        return tool_name, [files[index]], [embeds[index]]
+
+    monkeypatch.setattr(parallel_tools, "_core_process_tool_result", process)
+    emitter = AsyncMock() if with_emitter else None
+    payload = await parallel_tools.Tools().run_tools_parallel(
+        [parallel_tools.ToolCallItem(name=name) for name in names],
+        __request__=SimpleNamespace(), __user__=make_user().model_dump(),
+        __metadata__={"tools": image_tools()}, __event_emitter__=emitter,
+    )
+    results = json.loads(payload)["results"]
+
+    if emitter:
+        assert [call.args[0] for call in emitter.await_args_list] == [
+            {"type": "files", "data": {"files": files}},
+            {"type": "embeds", "data": {"embeds": embeds}},
+        ]
+        assert all("files" not in result and "embeds" not in result for result in results)
+    else:
+        assert [result["files"] for result in results] == [[file] for file in files]
+        assert [result["embeds"] for result in results] == [[embed] for embed in embeds]
+    assert [(result["tool_name"], result["result"]) for result in results] == [(name, name) for name in names]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("module_name", ["sub_agent", "parallel_tools"])
 @pytest.mark.parametrize("name", ["search_web", "view_file", "fetch_url"])
@@ -328,9 +382,12 @@ async def test_citations_follow_core_source_tools(monkeypatch, module_name, name
     tools = {name: {"callable": tool, "spec": {"name": name, "parameters": {"properties": {"url": {"type": "string"}}}}}}
     params = {"url": "https://example.com/page"}
     if module_name == "sub_agent":
-        await module.execute_tool_call({"id": "call", "function": {"name": name, "arguments": json.dumps(params)}}, tools, {}, event_emitter=emit)
+        await module.execute_tool_call(
+            {"id": "call", "function": {"name": name, "arguments": json.dumps(params)}},
+            tools, {"__metadata__": {}}, event_emitter=emit, state=module.ToolCallState(),
+        )
     else:
-        await module.execute_single_tool(name, params, tools, {}, event_emitter=emit)
+        await module.execute_single_tool(name, params, tools, {"__metadata__": {}}, event_emitter=emit)
     sources = [event["data"] for event in events if event["type"] == "source"]
     assert len(sources) == (0 if name == "search_web" else 1)
     if name == "view_file":

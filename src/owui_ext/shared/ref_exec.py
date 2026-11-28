@@ -104,8 +104,6 @@ class RefTextClassification:
     utf8_bytes: int | None
     sha256: str | None
     line_count: int | None
-    token_count: int | None
-    encoder_failed: bool
 
     def __post_init__(self) -> None:
         if self.eligible and (
@@ -119,8 +117,6 @@ class RefTextClassification:
 @dataclass(frozen=True, slots=True)
 class RefProjectionPlan:
     catalog: tuple[RefCatalogEntry, ...]
-    manifests: tuple[RefManifest, ...]
-    reader_schema: MappingProxyType | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3193,7 +3189,6 @@ def _classify_ref_text_sync(
     *,
     threshold_tokens: int,
     encoder: Any = None,
-    request: Any = None,
 ) -> RefTextClassification:
     utf8_bytes = 0
     line_count = 0
@@ -3207,24 +3202,17 @@ def _classify_ref_text_sync(
                 utf8_bytes=None,
                 sha256=None,
                 line_count=None,
-                token_count=None,
-                encoder_failed=False,
             )
         line_count += chunk.count("\n")
     if text and not text.endswith("\n"):
         line_count += 1
-    token_count = None
-    encoder_failed = False
     eligible = utf8_bytes > REF_EXEC_CLASSIFY_EXACT_ENCODE_MAX_BYTES
     resolved_encoder = encoder
     if not eligible:
         if resolved_encoder is None:
-            resolved_encoder, _ = _ref_exec_get_tiktoken_encoder(request)
-        if resolved_encoder is None:
-            encoder_failed = True
-        else:
+            resolved_encoder, _ = _ref_exec_get_tiktoken_encoder()
+        if resolved_encoder is not None:
             token_count = _ref_exec_encode_text_token_count(resolved_encoder, text)
-            encoder_failed = token_count is None
             eligible = token_count is not None and token_count >= threshold_tokens
     if not eligible:
         return RefTextClassification(
@@ -3232,8 +3220,6 @@ def _classify_ref_text_sync(
             utf8_bytes=utf8_bytes,
             sha256=None,
             line_count=line_count,
-            token_count=token_count,
-            encoder_failed=encoder_failed,
         )
     measurement = _measure_ref_text(text)
     if measurement is None:
@@ -3242,8 +3228,6 @@ def _classify_ref_text_sync(
             utf8_bytes=None,
             sha256=None,
             line_count=None,
-            token_count=None,
-            encoder_failed=False,
         )
     utf8_bytes, line_count, text_hash = measurement
     return RefTextClassification(
@@ -3251,8 +3235,6 @@ def _classify_ref_text_sync(
         utf8_bytes=utf8_bytes,
         sha256=text_hash,
         line_count=line_count,
-        token_count=token_count,
-        encoder_failed=False,
     )
 
 
@@ -3261,14 +3243,12 @@ async def classify_ref_text(
     *,
     threshold_tokens: int,
     encoder: Any = None,
-    request: Any = None,
 ) -> RefTextClassification:
     return await asyncio.to_thread(
         _classify_ref_text_sync,
         text,
         threshold_tokens=threshold_tokens,
         encoder=encoder,
-        request=request,
     )
 
 
@@ -3388,11 +3368,10 @@ def _cached_tool_ref_preview_sync(
     *,
     threshold_tokens: int,
     encoder: Any,
-    request: Any,
     cache: dict[tuple[str, int, int], tuple[Any, str]],
 ) -> str | None:
     if encoder is None:
-        encoder, _ = _ref_exec_get_tiktoken_encoder(request)
+        encoder, _ = _ref_exec_get_tiktoken_encoder()
     key = (ref, threshold_tokens, id(encoder))
     cached = cache.get(key)
     if cached is not None:
@@ -3412,14 +3391,11 @@ async def project_native_tool_texts(
     *,
     threshold_tokens: int,
     encoder: Any = None,
-    request: Any = None,
-    preview_cache: dict[tuple[str, int, int], tuple[Any, str]] | None = None,
-    classification_cache: dict[str, RefTextClassification] | None = None,
+    preview_cache: dict[tuple[str, int, int], tuple[Any, str]],
+    classification_cache: dict[str, RefTextClassification],
 ) -> RefProjectionPlan:
     """Classify oversized native tool texts and build their ref projection plan."""
     catalog_by_hash: dict[str, RefCatalogEntry] = {}
-    if preview_cache is None:
-        preview_cache = {}
     names_by_call_id = _native_tool_names_by_call_id(messages)
 
     eligible_results: list[tuple[str, str, RefTextMeasurement]] = []
@@ -3435,25 +3411,20 @@ async def project_native_tool_texts(
             if isinstance(tool_call_id, str)
             else "unknown"
         )
-        classification = None
-        if classification_cache is not None:
-            classification = classification_cache.get(content)
+        classification = classification_cache.get(content)
         if classification is None:
             classification = await classify_ref_text(
                 content,
                 threshold_tokens=threshold_tokens,
                 encoder=encoder,
-                request=request,
             )
-            if classification_cache is not None:
-                classification_cache[content] = classification
+            classification_cache[content] = classification
         if not classification.eligible:
             continue
         utf8_bytes = classification.utf8_bytes
         line_count = classification.line_count
         text_hash = classification.sha256
-        if utf8_bytes is None or line_count is None or text_hash is None:
-            raise InvalidRefTextClassificationError
+        assert utf8_bytes is not None and line_count is not None and text_hash is not None
         measurement: RefTextMeasurement = (utf8_bytes, line_count, text_hash)
         eligible_results.append((content, paired_name, measurement))
 
@@ -3467,7 +3438,6 @@ async def project_native_tool_texts(
             utf8_bytes,
             threshold_tokens=threshold_tokens,
             encoder=encoder,
-            request=request,
             cache=preview_cache,
         )
         if preview is None:
@@ -3487,12 +3457,7 @@ async def project_native_tool_texts(
                 preview_text=preview,
             ),
         )
-    catalog = tuple(catalog_by_hash.values())
-    return RefProjectionPlan(
-        catalog=catalog,
-        manifests=tuple(entry.manifest for entry in catalog),
-        reader_schema=REF_EXEC_TOOL_SPEC if catalog else None,
-    )
+    return RefProjectionPlan(catalog=tuple(catalog_by_hash.values()))
 
 def _apply_ref_projection_plan_sync(
     messages: list[dict[str, Any]],
@@ -3541,12 +3506,8 @@ def _ref_exec_encode_text_token_count(encoder: Any, text: str) -> int | None:
         return None
 
 
-def _ref_exec_tiktoken_encoding_names(request: Any = None) -> list[str]:
+def _ref_exec_tiktoken_encoding_names() -> list[str]:
     names: list[str] = []
-    config = getattr(getattr(getattr(request, "app", None), "state", None), "config", None)
-    configured = getattr(config, "TIKTOKEN_ENCODING_NAME", None)
-    if configured:
-        names.append(str(configured))
     try:
         from open_webui import config as open_webui_config
 
@@ -3559,13 +3520,13 @@ def _ref_exec_tiktoken_encoding_names(request: Any = None) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _ref_exec_get_tiktoken_encoder(request: Any = None) -> tuple[Any | None, str | None]:
+def _ref_exec_get_tiktoken_encoder() -> tuple[Any | None, str | None]:
     try:
         import tiktoken
     except Exception:
         return None, None
 
-    for encoding_name in _ref_exec_tiktoken_encoding_names(request):
+    for encoding_name in _ref_exec_tiktoken_encoding_names():
         try:
             return tiktoken.get_encoding(encoding_name), encoding_name
         except Exception:

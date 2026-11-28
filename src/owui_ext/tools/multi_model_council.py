@@ -2,7 +2,7 @@
 title: Multi Model Council
 description: Run a multi-model council decision with majority vote. Each council member operates independently, can use tools (web search, knowledge bases, etc.) for analysis, and returns their vote with reasoning.
 author: https://github.com/skyzi000
-version: 0.1.34
+version: 0.1.35
 license: MIT
 required_open_webui_version: 0.7.0
 """
@@ -15,7 +15,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from fastapi import Request
 from pydantic import BaseModel, Field
 
-from owui_ext.shared.async_utils import maybe_await
 from owui_ext.shared.agent_requests import (
     APPROVE_ONCE_PARAM,
     AgentRequests,
@@ -194,35 +193,14 @@ async def run_agent_loop(
     tools_dict: dict,
     max_iterations: int,
     extra_params: dict,
-    apply_inlet_filters: bool,
-    agent_name: str = "Agent",
+    filter_pipeline: dict,
+    agent_name: str,
+    skills: list[str],
+    status_truncate_chars: int,
     event_emitter: Optional[Callable] = None,
-    filter_pipeline: Optional[dict] = None,
-    skills: list[str] = (),
-    status_truncate_chars: int = 0,
 ) -> str:
-    from open_webui.models.users import UserModel
-
-    if extra_params is None:
-        extra_params = {}
     generate_chat_completion = core_chat_completion(extra_params)
     tool_request = isolate_tool_request(extra_params.get("__request__"))
-
-    # Prepare user object
-    if isinstance(user, dict):
-        user_obj = UserModel(**user)
-    else:
-        user_obj = user
-
-    if filter_pipeline is None:
-        filter_pipeline = await resolve_model_filter_pipeline(
-            apply_inlet_filters,
-            request,
-            model_id,
-            extra_params.get("__metadata__", {}).get("filter_ids", []),
-            user_obj,
-            messages,
-        )
 
     agent_requests = AgentRequests(
         tools_dict or {}, extra_params, await model_custom_tools(filter_pipeline)
@@ -273,7 +251,7 @@ async def run_agent_loop(
             response = await generate_chat_completion(
                 request=agent_requests.chat_request,
                 form_data=form_data,
-                user=user_obj,
+                user=user,
                 bypass_filter=True,
             )
         except Exception as exc:
@@ -442,7 +420,7 @@ async def run_agent_loop(
         response = await generate_chat_completion(
             request=agent_requests.chat_request,
             form_data=form_data,
-            user=user_obj,
+            user=user,
             bypass_filter=True,
         )
     except Exception as exc:
@@ -990,7 +968,6 @@ CRITICAL RULES:
                 excluded_tool_ids=excluded_tool_ids,
                 resolved_terminal_id=resolved_terminal_id,
                 resolved_direct_tool_servers=resolved_direct_tool_servers,
-                include_terminal_agents_md=True,
             )
             # Retain clients before skill registration can fail or be cancelled.
             if mcp_clients:
@@ -1018,7 +995,6 @@ CRITICAL RULES:
                 tools_dict=tools_dict,
                 max_iterations=self.valves.MAX_ITERATIONS,
                 extra_params=member_extra_params,
-                apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
                 agent_name=member_model_id,
                 event_emitter=__event_emitter__,
                 status_truncate_chars=self.valves.STATUS_TRUNCATE_CHARS,
@@ -1066,7 +1042,9 @@ CRITICAL RULES:
                 await emitter.emit(
                     description=truncate_status(
                         f"[{model_id}] Failed: {cause}", self.valves.STATUS_TRUNCATE_CHARS
-                    )
+                    ),
+                    status="in_progress",
+                    done=False,
                 )
                 continue
 

@@ -128,7 +128,6 @@ async def test_ref_threshold_exact_counts_65536_bytes_off_thread() -> None:
     )
 
     assert result.eligible is False
-    assert result.token_count == 9_999
     assert encoder.calls[0][2] != event_loop_thread
 
 
@@ -141,26 +140,25 @@ async def test_ref_threshold_externalizes_at_equal_token_limit() -> None:
     )
 
     assert result.eligible is True
-    assert result.token_count == 1_000
 
 
 @pytest.mark.asyncio
 async def test_ref_threshold_encoder_failure_keeps_only_that_text_raw() -> None:
+    encoder = CountingEncoder(fail=True)
     bounded = await mod.classify_ref_text(
         "x" * 65_536,
         threshold_tokens=1_000,
-        encoder=CountingEncoder(fail=True),
+        encoder=encoder,
     )
     giant = await mod.classify_ref_text(
         "x" * 65_537,
         threshold_tokens=1_000,
-        encoder=CountingEncoder(fail=True),
+        encoder=encoder,
     )
 
     assert bounded.eligible is False
-    assert bounded.encoder_failed is True
     assert giant.eligible is True
-    assert giant.encoder_failed is False
+    assert len(encoder.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -191,7 +189,7 @@ async def test_tool_preview_threshold_includes_marker_budget(
     source = "x" * size
     messages = [{"role": "tool", "tool_call_id": "call", "content": source}]
     plan = await mod.project_native_tool_texts(
-        messages, threshold_tokens=1_000, encoder=encoder
+        messages, threshold_tokens=1_000, encoder=encoder, preview_cache={}, classification_cache={}
     )
     projected = await mod.apply_ref_projection_plan(messages, plan)
 
@@ -227,6 +225,8 @@ async def test_tool_preview_preserves_utf8_head_tail_and_full_source_identity(
         [{"role": "tool", "tool_call_id": "call", "content": source}],
         threshold_tokens=1_000,
         encoder=encoder,
+        preview_cache={},
+        classification_cache={},
     )
     entry = plan.catalog[0]
     head, command, tail = _preview_parts(entry.preview_text or "")
@@ -258,6 +258,8 @@ async def test_tool_preview_fills_token_and_byte_budgets_without_exceeding_them(
         [{"role": "tool", "tool_call_id": "call", "content": source}],
         threshold_tokens=1_000,
         encoder=encoder,
+        preview_cache={},
+        classification_cache={},
     )
     assert 950 <= len(encoder.encode(plan.catalog[0].preview_text or "")) < 1_000
 
@@ -265,6 +267,8 @@ async def test_tool_preview_fills_token_and_byte_budgets_without_exceeding_them(
         [{"role": "tool", "tool_call_id": "call", "content": "a" * 200_000}],
         threshold_tokens=1_000_000,
         encoder=CountingEncoder(count=1),
+        preview_cache={},
+        classification_cache={},
     )
     assert (
         len((byte_plan.catalog[0].preview_text or "").encode())
@@ -292,6 +296,8 @@ async def test_tool_preview_marker_recovers_omitted_middle_across_reader_pages()
         [{"role": "tool", "tool_call_id": "call", "content": source}],
         threshold_tokens=1_000,
         encoder=encoder,
+        preview_cache={},
+        classification_cache={},
     )
     head, command, tail = _preview_parts(plan.catalog[0].preview_text or "")
     reader, refs, _store = await _reader_fixture(
@@ -334,13 +340,13 @@ async def test_tool_preview_counter_failure_falls_back_to_byte_budget(
     source = "oversized result\n" * 10_000
     messages = [{"role": "tool", "tool_call_id": "call", "content": source}]
     monkeypatch.setattr(
-        mod, "_ref_exec_get_tiktoken_encoder", lambda _request=None: (None, None)
+        mod, "_ref_exec_get_tiktoken_encoder", lambda: (None, None)
     )
 
     recovering_encoder = RecoveringEncoder()
     for encoder in (None, recovering_encoder):
         plan = await mod.project_native_tool_texts(
-            messages, threshold_tokens=1_000, encoder=encoder
+            messages, threshold_tokens=1_000, encoder=encoder, preview_cache={}, classification_cache={}
         )
         assert len(plan.catalog) == 1
         projected = await mod.apply_ref_projection_plan(messages, plan)
@@ -366,10 +372,10 @@ async def test_tool_preview_rendering_is_worker_bound_and_run_cached(
     monkeypatch.setattr(mod, "_render_tool_ref_preview_sync", tracked)
     cache: dict[tuple[str, int, int], tuple[Any, str]] = {}
     first = await mod.project_native_tool_texts(
-        messages, threshold_tokens=1_000, encoder=encoder, preview_cache=cache
+        messages, threshold_tokens=1_000, encoder=encoder, preview_cache=cache, classification_cache={}
     )
     second = await mod.project_native_tool_texts(
-        messages, threshold_tokens=1_000, encoder=encoder, preview_cache=cache
+        messages, threshold_tokens=1_000, encoder=encoder, preview_cache=cache, classification_cache={}
     )
     projected = await mod.apply_ref_projection_plan(messages, first)
     assert await mod.apply_ref_projection_plan(messages, second) == projected
@@ -378,17 +384,17 @@ async def test_tool_preview_rendering_is_worker_bound_and_run_cached(
     assert threads[0] != threading.get_ident()
 
     smaller = await mod.project_native_tool_texts(
-        messages, threshold_tokens=500, encoder=encoder, preview_cache=cache
+        messages, threshold_tokens=500, encoder=encoder, preview_cache=cache, classification_cache={}
     )
     assert len(threads) == 2
     assert len(encoder.encode(smaller.catalog[0].preview_text or "")) < 500
     assert smaller.catalog[0].preview_text != first.catalog[0].preview_text
     await mod.project_native_tool_texts(
-        messages, threshold_tokens=1_000, encoder=encoder, preview_cache={}
+        messages, threshold_tokens=1_000, encoder=encoder, preview_cache={}, classification_cache={}
     )
     assert len(threads) == 3
     await mod.project_native_tool_texts(
-        messages, threshold_tokens=1_000, encoder=PreviewByteEncoder(), preview_cache=cache
+        messages, threshold_tokens=1_000, encoder=PreviewByteEncoder(), preview_cache=cache, classification_cache={}
     )
     assert len(threads) == 4
 
@@ -419,7 +425,7 @@ async def test_tool_preview_rendering_failure_never_forwards_raw(
 
     with pytest.raises(mod.RefProjectionError) as failure:
         await mod.project_native_tool_texts(
-            messages, threshold_tokens=1_000, encoder=PreviewByteEncoder()
+            messages, threshold_tokens=1_000, encoder=PreviewByteEncoder(), preview_cache={}, classification_cache={}
         )
 
     assert "before provider forward" in str(failure.value)
@@ -875,7 +881,7 @@ async def test_reader_resolves_encoder_off_the_event_loop(monkeypatch) -> None:
     release = threading.Event()
     seen: list[threading.Thread] = []
 
-    def stub_resolver(_request: Any = None) -> tuple[None, None]:
+    def stub_resolver() -> tuple[None, None]:
         seen.append(threading.current_thread())
         loop.call_soon_threadsafe(started.set)
         if threading.current_thread() is loop_thread:

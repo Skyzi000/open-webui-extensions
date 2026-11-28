@@ -216,7 +216,7 @@ async def test_branches_share_effective_tools_but_keep_routes_and_metadata_separ
     assert len(pipelines) == len(calls) == 3
     assert len({id(pipeline["context"]) for pipeline in pipelines}) == 3
     assert len({id(call["extra_params"]["__metadata__"]) for call in calls}) == 3
-    assert skills == [entry[1] for entry in loaded]
+    assert skills == ([entry[1] for entry in loaded] if mode == "magi" else [])
     for call in calls:
         pipeline = call["filter_pipeline"]
         assert any(pipeline is item for item in pipelines)
@@ -254,12 +254,14 @@ async def test_branches_keep_separate_arena_routes_and_close_mcp_after_setup_fai
         clients = {"mcp": object()}
         loaded.append((target, extra, clients))
         await asyncio.sleep(0)
+        if mode == "parallel" and target is denied:
+            raise RuntimeError("Setup failed")
         return {}, clients
 
     async def register(tools, request, extra):
         skills.append(extra)
         if extra["__model__"] is denied:
-            raise RuntimeError("Skill setup failed")
+            raise RuntimeError("Setup failed")
 
     async def cleanup(*clients):
         closed.extend(clients)
@@ -278,11 +280,11 @@ async def test_branches_keep_separate_arena_routes_and_close_mcp_after_setup_fai
     if mode == "parallel":
         assert [item["description"] for item in result["results"]] == ["Task 0", "Task 1"]
         assert result["results"][0]["result"] == '{"vote": "A"}'
-        assert result["results"][1]["error"] == "Skill setup failed"
+        assert result["results"][1]["error"] == "Setup failed"
     else:
         assert set(result["agents"]) == {"MELCHIOR", "BALTHASAR", "CASPER"}
         assert result["agents"]["BALTHASAR"] == {
-            "vote": "abstain", "error": "Skill setup failed", "benefits": [], "risks": [], "sources": [],
+            "vote": "abstain", "error": "Setup failed", "benefits": [], "risks": [], "sources": [],
         }
         assert result["vote_tally"] == {"A": 2, "B": 0, "abstain": 1}
     assert loop.await_count == (1 if mode == "parallel" else 2)
@@ -290,8 +292,8 @@ async def test_branches_keep_separate_arena_routes_and_close_mcp_after_setup_fai
     expected = [allowed, denied]
     assert [entry[0] for entry in loaded] == expected
     assert [entry[1]["__metadata__"]["branch"] for entry in loaded] == list(range(len(expected)))
-    assert skills == [entry[1] for entry in loaded]
-    assert closed == [entry[2] for entry in loaded]
+    assert skills == ([entry[1] for entry in loaded] if mode == "magi" else [])
+    assert closed == [entry[2] for entry in loaded if mode == "magi" or entry[0] is not denied]
     assert metadata == {"filter_ids": []}
 
 

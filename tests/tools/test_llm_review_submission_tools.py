@@ -324,6 +324,19 @@ class _FakeRequest:
     app = _FakeApp()
 
 
+async def _run_agent_loop(*, request, model_id, messages, **kwargs):
+    from open_webui.models.users import UserModel
+    from unittest.mock import AsyncMock
+
+    user = UserModel(id="u1", name="tester", email="t@example.test", role="user")
+    pipeline = await llm_review.resolve_model_filter_pipeline(False, request, model_id, [], user, messages)
+    kwargs.setdefault("event_emitter", AsyncMock())
+    kwargs.setdefault("extra_params", {})
+    return await llm_review.run_agent_loop(
+        request=request, user=user, model_id=model_id, messages=messages, filter_pipeline=pipeline, **kwargs
+    )
+
+
 @pytest.mark.asyncio
 async def test_run_agent_loop_breaks_after_submission_tool(monkeypatch):
     """When the agent calls a tool in submission_tool_names, the loop MUST
@@ -385,19 +398,14 @@ async def test_run_agent_loop_breaks_after_submission_tool(monkeypatch):
             ]
         }
 
-    # run_agent_loop imports generate_chat_completion lazily inside the
-    # function body — patch via sys.modules so the import inside picks up
-    # our fake. Also stub UserModel so run_agent_loop doesn't try to
-    # construct the real OWUI model wrapper.
     import types as _types
 
     fake_chat_module = _types.ModuleType("open_webui.utils.chat")
     fake_chat_module.generate_chat_completion = fake_completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", fake_chat_module)
 
-    result = await llm_review.run_agent_loop(
+    result = await _run_agent_loop(
         request=request,
-        user={"id": "u1", "name": "tester", "email": "t@example.test", "role": "user"},
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
@@ -405,7 +413,6 @@ async def test_run_agent_loop_breaks_after_submission_tool(monkeypatch):
         ],
         tools_dict=tools_dict,
         max_iterations=5,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
     )
 
@@ -513,14 +520,8 @@ async def test_run_agent_loop_max_iterations_fallback_can_still_submit(monkeypat
     fake_chat_module.generate_chat_completion = fake_completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", fake_chat_module)
 
-    await llm_review.run_agent_loop(
+    await _run_agent_loop(
         request=request,
-        user={
-            "id": "u1",
-            "name": "tester",
-            "email": "t@example.test",
-            "role": "user",
-        },
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
@@ -528,7 +529,6 @@ async def test_run_agent_loop_max_iterations_fallback_can_still_submit(monkeypat
         ],
         tools_dict=tools_dict,
         max_iterations=1,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
     )
 
@@ -616,9 +616,8 @@ async def test_run_agent_loop_skips_tools_after_submission_in_same_batch(monkeyp
     fake_chat_module.generate_chat_completion = fake_completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", fake_chat_module)
 
-    await llm_review.run_agent_loop(
+    await _run_agent_loop(
         request=request,
-        user={"id": "u1", "name": "tester", "email": "t@example.test", "role": "user"},
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
@@ -626,7 +625,6 @@ async def test_run_agent_loop_skips_tools_after_submission_in_same_batch(monkeyp
         ],
         tools_dict=tools_dict,
         max_iterations=3,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
     )
 
@@ -655,17 +653,19 @@ async def test_run_agent_loop_final_iteration_note_mentions_submission_tool(
     fake_chat_module.generate_chat_completion = fake_completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", fake_chat_module)
 
-    await llm_review.run_agent_loop(
+    await _run_agent_loop(
         request=request,
-        user={"id": "u1", "name": "tester", "email": "t@example.test", "role": "user"},
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "initial user"},
         ],
-        tools_dict={},
+        tools_dict={
+            "submit_draft": llm_review.make_submission_tool(
+                spec=llm_review.build_submit_draft_spec(phase="compose", include_sources=False), capture={},
+            ),
+        },
         max_iterations=1,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
     )
 
@@ -749,9 +749,8 @@ async def test_run_agent_loop_reprompts_on_plain_content_under_strict_contract(
     fake_chat_module.generate_chat_completion = fake_completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", fake_chat_module)
 
-    await llm_review.run_agent_loop(
+    await _run_agent_loop(
         request=request,
-        user={"id": "u1", "name": "tester", "email": "t@example.test", "role": "user"},
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
@@ -759,7 +758,6 @@ async def test_run_agent_loop_reprompts_on_plain_content_under_strict_contract(
         ],
         tools_dict=tools_dict,
         max_iterations=2,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
     )
 
@@ -817,9 +815,8 @@ async def test_run_agent_loop_max_iter_fallback_merges_into_trailing_user_turn(
     fake_chat_module.generate_chat_completion = fake_completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", fake_chat_module)
 
-    await llm_review.run_agent_loop(
+    await _run_agent_loop(
         request=request,
-        user={"id": "u1", "name": "tester", "email": "t@example.test", "role": "user"},
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
@@ -827,7 +824,6 @@ async def test_run_agent_loop_max_iter_fallback_merges_into_trailing_user_turn(
         ],
         tools_dict=tools_dict,
         max_iterations=1,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
     )
 
@@ -897,9 +893,8 @@ async def test_run_agent_loop_status_emit_strips_submit_draft_payload(monkeypatc
     async def emitter(event):
         emitted_events.append(event)
 
-    await llm_review.run_agent_loop(
+    await _run_agent_loop(
         request=request,
-        user={"id": "u1", "name": "tester", "email": "t@example.test", "role": "user"},
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
@@ -907,7 +902,6 @@ async def test_run_agent_loop_status_emit_strips_submit_draft_payload(monkeypatc
         ],
         tools_dict=tools_dict,
         max_iterations=1,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
         event_emitter=emitter,
     )
@@ -1724,9 +1718,8 @@ async def test_missing_submission_does_not_salvage_content_json(monkeypatch):
     fake_chat_module.generate_chat_completion = fake_completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", fake_chat_module)
 
-    content = await llm_review.run_agent_loop(
+    content = await _run_agent_loop(
         request=request,
-        user={"id": "u1", "name": "tester", "email": "t@example.test", "role": "user"},
         model_id="fake-model",
         messages=[
             {"role": "system", "content": "sys"},
@@ -1734,7 +1727,6 @@ async def test_missing_submission_does_not_salvage_content_json(monkeypatch):
         ],
         tools_dict=tools_dict,
         max_iterations=1,
-        apply_inlet_filters=False,
         submission_tool_names={"submit_draft"},
     )
 

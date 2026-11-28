@@ -2,7 +2,7 @@
 title: LLM Review
 description: Run a collaborative writing process where multiple persona agents each produce a distinct, original draft — drafting independently, reviewing peers, and revising their own draft across multiple rounds. Returns one divergent draft per persona rather than a merged output. Independent implementation inspired by arXiv:2601.08003 "LLM Review".
 author: https://github.com/skyzi000
-version: 0.5.22
+version: 0.5.23
 license: MIT
 required_open_webui_version: 0.7.0
 """
@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from html.parser import HTMLParser
 from typing import Any, Callable, Literal, Optional, Type
 
+import markdown as _markdown_mod
 from fastapi import Request
 from pydantic import BaseModel, Field
 
@@ -47,7 +48,6 @@ from owui_ext.shared.tool_execution import (
     call_targets,
     execute_direct_tool_call,
     execute_tool_call,
-    final_answer_instruction,
     normalize_terminal_tools_result,
     order_file_events,
     process_tool_result,
@@ -75,11 +75,6 @@ from owui_ext.shared.tool_servers import (
     resolve_terminal_id_from_request_and_metadata,
 )
 from owui_ext.shared.valves import coerce_user_valves
-
-try:
-    import markdown as _markdown_mod
-except ImportError:
-    _markdown_mod = None
 
 log = logging.getLogger(__name__)
 
@@ -888,14 +883,12 @@ class _MarkdownSanitizer(HTMLParser):
 def _render_markdown(text: Any) -> str:
     """Convert Markdown ``text`` to sanitized HTML.
 
-    Returns ``""`` for blank input. If the ``markdown`` library isn't
-    importable or raises mid-render, falls back to a ``<pre>`` of the
-    HTML-escaped original so the draft is always at least readable.
+    Returns ``""`` for blank input. If the ``markdown`` library raises
+    mid-render, falls back to a ``<pre>`` of the HTML-escaped original so
+    the draft is always at least readable.
     """
     if not isinstance(text, str) or not text.strip():
         return ""
-    if _markdown_mod is None:
-        return f'<pre class="md-fallback">{_html_escape(text)}</pre>'
     try:
         raw_html = _markdown_mod.markdown(
             text,
@@ -1465,7 +1458,7 @@ _ACTIVITY_LOG_LIMIT = 12
 _TOOL_CALL_CARD_KEY = "llm_review_tool_call"
 
 
-def _truncate(s: Any, n: int = 160) -> str:
+def _truncate(s: Any, n: int) -> str:
     text = "" if s is None else str(s)
     text = text.replace("\r", " ").replace("\n", " ").strip()
     return text if len(text) <= n else text[: n - 1] + "\u2026"
@@ -1936,7 +1929,6 @@ class EventEmitter:
     async def tick_substep(
         self,
         *,
-        detail: Optional[str] = None,
         agent_state: Optional[dict[str, str]] = None,
     ) -> None:
         """Advance the bar by ``1 / _sub_total`` within the current phase.
@@ -1960,8 +1952,6 @@ class EventEmitter:
                          / float(self._total_steps)) * 100.0,
                     ),
                 )
-            if detail is not None:
-                self._state["detail"] = detail
             if agent_state:
                 for aid, s in agent_state.items():
                     if aid in self._agents_by_id:
@@ -2262,14 +2252,14 @@ def _iter_json_candidates(text: str):
 
 
 def safe_json_loads(
-    text: str, *, expect_keys: Optional[Sequence[str]] = None
+    text: str, *, expect_keys: Sequence[str]
 ) -> Optional[dict]:
     """Best-effort JSON extraction from a noisy LLM response.
 
     Scans the text for JSON candidates (whole text → markdown fences →
-    balanced ``{...}`` spans) and returns the first parseable dict.
+    balanced ``{...}`` spans) and returns the first matching dict.
 
-    When ``expect_keys`` is provided the match is strict: only a dict
+    The match is strict: only a dict
     whose value at **at least one** of those keys is a **non-empty
     string** is returned. This is stricter than "contains the key" —
     LLMs sometimes emit a scratchpad like ``{"approach": "thinking..."}``
@@ -2279,37 +2269,25 @@ def safe_json_loads(
     string validation on the primary key lets us skip past them and
     pick up the real response that follows.
 
-    Without ``expect_keys``, behaviour matches the original "first
-    parseable dict wins" contract.
-
     Returns ``None`` when nothing valid matches."""
     if not text:
         return None
     text = text.strip()
 
-    expected: Optional[set[str]] = None
-    if expect_keys is not None:
-        expected = {k for k in expect_keys if isinstance(k, str) and k}
+    expected = {k for k in expect_keys if isinstance(k, str) and k}
 
-    first_dict: Optional[dict] = None
     for cand in _iter_json_candidates(text):
         if not isinstance(cand, dict):
             continue
-        if expected is None:
-            return cand
         for k in expected:
             v = cand.get(k)
             if isinstance(v, str) and v.strip():
                 return cand
-        if first_dict is None:
-            first_dict = cand
 
     # expect_keys set but no candidate carried a populated primary key —
     # return None so the caller doesn't silently latch onto a scratchpad
     # dict that happens to share a schema slot.
-    if expected is not None:
-        return None
-    return first_dict
+    return None
 
 
 # ============================================================================
@@ -2331,12 +2309,6 @@ def safe_json_loads(
 # fallback is preserved downstream for models that ignore the tool and
 # emit JSON anyway.
 # ============================================================================
-
-
-# Pseudo-tool names that should terminate the agent loop after they're called.
-# Centralised so run_agent_loop's early-break, _parse_agent_status's activity
-# classifier, and the per-phase factories all agree on the same set.
-SUBMISSION_TOOL_NAMES = frozenset({"submit_draft", "submit_review"})
 
 
 def _sources_schema() -> dict:
@@ -2948,13 +2920,12 @@ async def run_agent_loop(
     messages: list[dict],
     tools_dict: dict,
     max_iterations: int,
-    event_emitter: Optional[Callable] = None,
-    extra_params: Optional[dict] = None,
-    apply_inlet_filters: bool = True,
+    filter_pipeline: dict,
+    event_emitter: Callable,
+    extra_params: dict,
+    submission_tool_names: set[str],
     agent_name: str = "Agent",
     iteration_note_role: Literal["user", "system"] = "user",
-    submission_tool_names: Optional[set[str]] = None,
-    filter_pipeline: Optional[dict] = None,
     send_model_custom_tools: bool = True,
     skills: list[str] = (),
     display_labels: bool = False,
@@ -2963,7 +2934,7 @@ async def run_agent_loop(
 
     Adapted from sub_agent.run_sub_agent_loop with branded status messages.
 
-    ``submission_tool_names`` is an optional set of tool names that signal
+    ``submission_tool_names`` is the set of tool names that signal
     task completion when called. Once the agent invokes any tool in this
     set during an iteration, the loop executes the call(s) for the side
     effect (e.g. capturing the submission payload into a caller-owned
@@ -2973,8 +2944,6 @@ async def run_agent_loop(
     """
     from open_webui.models.users import UserModel
 
-    if extra_params is None:
-        extra_params = {}
     generate_chat_completion = core_chat_completion(extra_params)
     tool_request = isolate_tool_request(extra_params.get("__request__"))
 
@@ -2984,28 +2953,16 @@ async def run_agent_loop(
     else:
         user_obj = user
 
-    if filter_pipeline is None:
-        filter_pipeline = await resolve_model_filter_pipeline(
-            apply_inlet_filters,
-            request,
-            model_id,
-            extra_params.get("__metadata__", {}).get("filter_ids", []),
-            user_obj,
-            messages,
-        )
-
     custom_tools = (
         await model_custom_tools(filter_pipeline) if send_model_custom_tools else []
     )
     agent_requests = AgentRequests(
-        tools_dict or {}, extra_params, custom_tools, submission_tool_names or (), display_labels=display_labels
+        tools_dict, extra_params, custom_tools, submission_tool_names, display_labels=display_labels
     )
 
     async def emit_tool_result(
         card_id: str, tool_name: str, content: str, recorded_before: int, *, final_submission: bool = False
     ) -> None:
-        if not event_emitter:
-            return
         preview = content.replace("\n", " ") if content else "(empty)"
         failed = tool_call_failed(agent_requests.tool_state, recorded_before, content)
         await event_emitter({
@@ -3041,38 +2998,24 @@ async def run_agent_loop(
     while iteration < max_iterations:
         iteration += 1
 
-        if event_emitter:
-            await event_emitter(
-                {
-                    "type": "status",
-                    "data": {
-                        "description": f"[{agent_name}] Step {iteration}/{max_iterations}: Thinking...",
-                        "done": False,
-                    },
-                }
-            )
+        await event_emitter(
+            {
+                "type": "status",
+                "data": {
+                    "description": f"[{agent_name}] Step {iteration}/{max_iterations}: Thinking...",
+                    "done": False,
+                },
+            }
+        )
 
         iteration_info = f"[Iteration {iteration}/{max_iterations}]"
         if iteration == max_iterations:
-            # The old wording told the agent to "provide your final JSON
-            # response now" — that directive conflicts with the submission
-            # pseudo-tool contract (the new compose/review/revise prompts
-            # require a ``submit_draft`` / ``submit_review`` tool call and
-            # explicitly forbid content-JSON). When a submission tool is
-            # registered, name it so the agent has a clear, unambiguous
-            # final action; otherwise fall back to a tool-agnostic nudge.
-            if submission_tool_names:
-                names = ", ".join(sorted(f"``{n}``" for n in submission_tool_names))
-                iteration_info += (
-                    f" This is your FINAL opportunity. Call {names} now with "
-                    "your complete payload and end your turn — do not emit "
-                    "any further text."
-                )
-            else:
-                iteration_info += (
-                    " This is your FINAL tool call opportunity. Complete "
-                    "your task now and end your turn."
-                )
+            names = ", ".join(sorted(f"``{n}``" for n in submission_tool_names))
+            iteration_info += (
+                f" This is your FINAL opportunity. Call {names} now with "
+                "your complete payload and end your turn — do not emit "
+                "any further text."
+            )
 
         # Default role is "user" so the leading system message stays at the
         # beginning of the conversation — some chat templates and inference
@@ -3144,7 +3087,7 @@ async def run_agent_loop(
             content, tool_calls = take_tool_calls(choice, form_data, agent_requests.tool_state)
 
             # Emit status with LLM response content
-            if event_emitter and content:
+            if content:
                 await event_emitter(
                     {
                         "type": "status",
@@ -3173,38 +3116,35 @@ async def run_agent_loop(
             # (which exposes ONLY the submission tools and tells the
             # agent to submit) gets one more shot at the capture.
             if not tool_calls:
-                if submission_tool_names:
-                    current_messages.append(assistant_turn(message, content, None, extra_params))
-                    names = ", ".join(
-                        sorted(f"``{n}``" for n in submission_tool_names)
-                    )
-                    current_messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"You did not call {names}. Your turn is "
-                                "not complete until you submit your final "
-                                f"payload via {names}. Call the tool now "
-                                "with the complete payload — do not emit "
-                                "the answer as plain text."
+                current_messages.append(assistant_turn(message, content, None, extra_params))
+                names = ", ".join(
+                    sorted(f"``{n}``" for n in submission_tool_names)
+                )
+                current_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"You did not call {names}. Your turn is "
+                            "not complete until you submit your final "
+                            f"payload via {names}. Call the tool now "
+                            "with the complete payload — do not emit "
+                            "the answer as plain text."
+                        ),
+                    }
+                )
+                await event_emitter(
+                    {
+                        "type": "status",
+                        "data": {
+                            "description": (
+                                f"[{agent_name}] Step {iteration}: "
+                                "no submission tool called — re-prompting"
                             ),
-                        }
-                    )
-                    if event_emitter:
-                        await event_emitter(
-                            {
-                                "type": "status",
-                                "data": {
-                                    "description": (
-                                        f"[{agent_name}] Step {iteration}: "
-                                        "no submission tool called — re-prompting"
-                                    ),
-                                    "done": False,
-                                },
-                            }
-                        )
-                    continue
-                return content or ""
+                            "done": False,
+                        },
+                    }
+                )
+                continue
 
             # Normalize: filter out non-mapping entries from tool_calls
             if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes)):
@@ -3225,20 +3165,19 @@ async def run_agent_loop(
                 return content or ""
 
             # Emit status with tool calls summary
-            if event_emitter:
-                tool_names = [
-                    tc["function"].get("name", "unknown") if isinstance(tc.get("function"), Mapping) else "malformed"
-                    for tc in tool_calls
-                ]
-                await event_emitter(
-                    {
-                        "type": "status",
-                        "data": {
-                            "description": f"[{agent_name}] Step {iteration}: Calling {', '.join(tool_names)}",
-                            "done": False,
-                        },
-                    }
-                )
+            tool_names = [
+                tc["function"].get("name", "unknown") if isinstance(tc.get("function"), Mapping) else "malformed"
+                for tc in tool_calls
+            ]
+            await event_emitter(
+                {
+                    "type": "status",
+                    "data": {
+                        "description": f"[{agent_name}] Step {iteration}: Calling {', '.join(tool_names)}",
+                        "done": False,
+                    },
+                }
+            )
 
             normalized_tool_calls = []
             for tc in tool_calls:
@@ -3279,20 +3218,19 @@ async def run_agent_loop(
                 tool_args_raw = tc_func.get("arguments", "{}") if isinstance(tc_func, dict) else "{}"
 
                 card_id = uuid.uuid4().hex
-                if event_emitter:
-                    labels = tool_call_labels(tools_dict.get(tool_name), tool_args_raw)
-                    await event_emitter(
-                        {
-                            "type": "status",
-                            "data": {
-                                "description": build_tool_call_status_description(
-                                    agent_name, tool_name, tool_args_raw
-                                ),
-                                "done": False,
-                                _TOOL_CALL_CARD_KEY: {"call_id": card_id, "labels": labels},
-                            },
-                        }
-                    )
+                labels = tool_call_labels(tools_dict.get(tool_name), tool_args_raw)
+                await event_emitter(
+                    {
+                        "type": "status",
+                        "data": {
+                            "description": build_tool_call_status_description(
+                                agent_name, tool_name, tool_args_raw
+                            ),
+                            "done": False,
+                            _TOOL_CALL_CARD_KEY: {"call_id": card_id, "labels": labels},
+                        },
+                    }
+                )
 
                 recorded_before = len(agent_requests.tool_state.history)
                 result = await execute_tool_call(
@@ -3305,7 +3243,7 @@ async def run_agent_loop(
                     },
                     event_emitter=event_emitter,
                     state=agent_requests.tool_state,
-                    stop_after=frozenset(submission_tool_names or ()),
+                    stop_after=frozenset(submission_tool_names),
                 )
 
                 # Emit status with tool result preview
@@ -3322,8 +3260,7 @@ async def run_agent_loop(
                 )
 
                 if (
-                    submission_tool_names
-                    and submission_tool_names.intersection(call_targets(tool_call, tools_dict))
+                    submission_tool_names.intersection(call_targets(tool_call, tools_dict))
                     and not agent_requests.tool_state.round_error
                 ):
                     submission_tool_fired = True
@@ -3340,20 +3277,19 @@ async def run_agent_loop(
                 break
 
     stopped = bool(agent_requests.tool_state.stop_reason)
-    if event_emitter:
-        await event_emitter(
-            {
-                "type": "status",
-                "data": {
-                    "description": (
-                        f"[{agent_name}] Tool use stopped, finalizing..."
-                        if stopped
-                        else f"[{agent_name}] Max iterations ({max_iterations}) reached, finalizing..."
-                    ),
-                    "done": False,
-                },
-            }
-        )
+    await event_emitter(
+        {
+            "type": "status",
+            "data": {
+                "description": (
+                    f"[{agent_name}] Tool use stopped, finalizing..."
+                    if stopped
+                    else f"[{agent_name}] Max iterations ({max_iterations}) reached, finalizing..."
+                ),
+                "done": False,
+            },
+        }
+    )
 
     # Build the final-chance follow-up. Two contract differences from a
     # normal iteration:
@@ -3371,38 +3307,27 @@ async def run_agent_loop(
     #    submit — every tool-heavy run that spent its iterations on
     #    research would end in a guaranteed failure even when the
     #    agent actually produced a usable final answer.
-    final_tools_param = None
-    final_tools_dict = {}
-    if submission_tool_names and tools_dict:
-        final_tools_dict = {
-            name: tool
-            for name, tool in tools_dict.items()
-            if name in submission_tool_names
-        }
-        if final_tools_dict:
-            final_tools_param = [
-                {"type": "function", "function": tool.get("spec", {})}
-                for tool in final_tools_dict.values()
-            ]
+    final_tools_dict = {
+        name: tool
+        for name, tool in tools_dict.items()
+        if name in submission_tool_names
+    }
+    final_tools_param = [
+        {"type": "function", "function": tool.get("spec", {})}
+        for tool in final_tools_dict.values()
+    ]
 
     # Follow-up instruction. When submission tools are exposed, be
     # explicit about what the agent must do next — otherwise models
     # that ignored the submission tool on earlier iterations may
     # default to free-form content again.
-    if final_tools_param:
-        names = ", ".join(sorted(f"``{n}``" for n in submission_tool_names or ()))
-        final_user_content = (
-            ("Tool use has stopped for this response." if stopped else "Maximum tool iterations reached.")
-            + f" Call {names} NOW with your complete payload to submit your final "
-            "response. No other tools are available — submission is your "
-            "only remaining action. Do not emit any additional text."
-        )
-    else:
-        final_user_content = final_answer_instruction(
-            agent_requests.tool_state,
-            "Maximum tool iterations reached. Please provide your final "
-            "answer based on the information gathered so far.",
-        )
+    names = ", ".join(sorted(f"``{n}``" for n in submission_tool_names))
+    final_user_content = (
+        ("Tool use has stopped for this response." if stopped else "Maximum tool iterations reached.")
+        + f" Call {names} NOW with your complete payload to submit your final "
+        "response. No other tools are available — submission is your "
+        "only remaining action. Do not emit any additional text."
+    )
 
     final_messages = list(current_messages)
     if final_messages and final_messages[-1].get("role") == "user":
@@ -3485,19 +3410,18 @@ async def run_agent_loop(
                                     "function": {**tc_func, "arguments": args},
                                 }
                                 card_id = uuid.uuid4().hex
-                                if event_emitter:
-                                    await event_emitter(
-                                        {
-                                            "type": "status",
-                                            "data": {
-                                                "description": build_tool_call_status_description(
-                                                    agent_name, tool_name, args
-                                                ),
-                                                "done": False,
-                                                _TOOL_CALL_CARD_KEY: {"call_id": card_id, "final_submission": True},
-                                            },
-                                        }
-                                    )
+                                await event_emitter(
+                                    {
+                                        "type": "status",
+                                        "data": {
+                                            "description": build_tool_call_status_description(
+                                                agent_name, tool_name, args
+                                            ),
+                                            "done": False,
+                                            _TOOL_CALL_CARD_KEY: {"call_id": card_id, "final_submission": True},
+                                        },
+                                    }
+                                )
                                 recorded_before = len(agent_requests.tool_state.history)
                                 try:
                                     result = await execute_tool_call(
@@ -4462,7 +4386,6 @@ CRITICAL RULES:
                 excluded_tool_ids=excluded_tool_ids,
                 resolved_terminal_id=resolved_terminal_id,
                 resolved_direct_tool_servers=resolved_direct_tool_servers,
-                include_terminal_agents_md=True,
             )
             # Track clients before skill setup can fail or be cancelled.
             if mcp_clients:
@@ -4599,7 +4522,6 @@ CRITICAL RULES:
                         tools_dict=combined_tools,
                         max_iterations=self.valves.MAX_ITERATIONS,
                         extra_params=member_extra_params,
-                        apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
                         agent_name=f"{persona['name']}",
                         event_emitter=emitter.wrap_agent(agent_id, persona["name"]),
                         iteration_note_role=self.valves.ITERATION_NOTE_ROLE,
@@ -4815,7 +4737,6 @@ CRITICAL RULES:
                             tools_dict=review_tools,
                             max_iterations=int(self.valves.REVIEW_MAX_ITERATIONS),
                             extra_params=member_extra_params,
-                            apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
                             agent_name=f"{reviewer_persona['name']}\u2192{author_persona['name']}",
                             event_emitter=emitter.wrap_agent(
                                 reviewer_id,
@@ -4968,7 +4889,6 @@ CRITICAL RULES:
                             tools_dict=combined_tools,
                             max_iterations=self.valves.MAX_ITERATIONS,
                             extra_params=member_extra_params,
-                            apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
                             agent_name=f"{persona['name']}",
                             event_emitter=emitter.wrap_agent(agent_id, persona["name"]),
                             iteration_note_role=self.valves.ITERATION_NOTE_ROLE,

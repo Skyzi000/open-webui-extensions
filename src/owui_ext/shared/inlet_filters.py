@@ -171,11 +171,8 @@ async def resolve_model_filter_pipeline(
         )
 
         enabled_filter_ids = list(enabled_filter_ids or [])
-        get_filter_functions = getattr(filter_utils, "get_filter_functions", None)
-        if callable(get_filter_functions):
-            filter_functions = await _inlet_filters_maybe_await(
-                get_filter_functions(request, model, enabled_filter_ids)
-            )
+        if hasattr(filter_utils, "get_filter_functions"):
+            filter_functions = await filter_utils.get_filter_functions(request, model, enabled_filter_ids)
         else:
             from open_webui.models.functions import Functions
 
@@ -209,15 +206,12 @@ async def resolve_model_filter_pipeline(
 
 
 async def _apply_filter_pipeline(
-    filter_pipeline: dict[str, Any] | None,
+    filter_pipeline: dict[str, Any],
     request: Request,
     form_data: dict,
     extra_params: dict,
     filter_type: str,
 ) -> dict:
-    if filter_pipeline is None:
-        return form_data
-
     if filter_type == "inlet":
         form_data["model"] = filter_pipeline["model_id"]
 
@@ -261,7 +255,7 @@ async def _apply_filter_pipeline(
 
 
 async def apply_inlet_filters_if_enabled(
-    filter_pipeline: dict[str, Any] | None,
+    filter_pipeline: dict[str, Any],
     request: Request,
     form_data: dict,
     extra_params: dict,
@@ -272,7 +266,7 @@ async def apply_inlet_filters_if_enabled(
 
 
 async def finalize_model_request(
-    filter_pipeline: dict[str, Any] | None,
+    filter_pipeline: dict[str, Any],
     request: Request,
     form_data: dict,
     extra_params: dict,

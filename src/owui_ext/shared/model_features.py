@@ -5,12 +5,10 @@ from typing import Optional
 
 def _attached_knowledge_types(
     model: Optional[dict],
-    metadata: Optional[dict] = None,
+    metadata: dict,
 ) -> set[str]:
     if not isinstance(model, dict):
         model = {}
-    if not isinstance(metadata, dict):
-        metadata = {}
 
     model_meta = model.get("info", {}).get("meta", {})
     knowledge_items = list(model_meta.get("knowledge") or [])
@@ -40,7 +38,7 @@ def _attached_knowledge_types(
 
 def model_has_note_knowledge(
     model: Optional[dict],
-    metadata: Optional[dict] = None,
+    metadata: dict,
 ) -> bool:
     """Return True if Core can expose view_note for attached knowledge."""
     return "note" in _attached_knowledge_types(model, metadata)
@@ -48,7 +46,7 @@ def model_has_note_knowledge(
 
 def model_has_file_knowledge(
     model: Optional[dict],
-    metadata: Optional[dict] = None,
+    metadata: dict,
 ) -> bool:
     """Return True if Core can expose view_file for attached knowledge."""
     return not _attached_knowledge_types(model, metadata).isdisjoint(
