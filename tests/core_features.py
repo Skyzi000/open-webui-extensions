@@ -3,6 +3,7 @@
 import importlib
 import importlib.util
 import inspect
+import re
 import sys
 
 import pytest
@@ -51,6 +52,16 @@ _process_tool_result = getattr(_middleware, "process_tool_result", None)
 _get_reasoning_format = getattr(_middleware, "get_reasoning_format", None)
 _builtin = _optional_module("open_webui.tools.builtin")
 CORE_RUNS_DIRECT_TOOLS = callable(_process_tool_result) and "direct_tool" in inspect.signature(_process_tool_result).parameters
+_core_minor = tuple(map(int, re.findall(r"\d+", importlib.import_module("open_webui.env").VERSION)[:2]))
+needs_builtin_session_gate = pytest.mark.skipif(
+    _core_minor < (0, 10), reason="Core before 0.10.0 does not gate builtin tools on session_id"
+)
+needs_builtin_native_gate = pytest.mark.skipif(
+    _core_minor >= (0, 10), reason="Core 0.10.0+ does not require an explicit native mode for builtin tools"
+)
+needs_builtin_note_gate = pytest.mark.skipif(
+    _core_minor < (0, 11), reason="Core before 0.11.0 has no builtin tool exception for note chats"
+)
 
 needs_machines = pytest.mark.skipif(MACHINE != "machine", reason="Core before 0.13.5 has no machine_id")
 needs_direct_connections = pytest.mark.skipif(

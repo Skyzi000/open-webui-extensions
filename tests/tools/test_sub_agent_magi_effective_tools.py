@@ -51,7 +51,10 @@ async def test_effective_route_controls_loading_and_every_provider_request(
         state=SimpleNamespace(direct=route == "direct", model=effective),
         body=AsyncMock(return_value=b"{}"),
     )
-    metadata = {ID_KEY: "terminal", "tool_ids": ["regular"], "filter_ids": []}
+    metadata = {
+        ID_KEY: "terminal", "tool_ids": ["regular"], "filter_ids": [],
+        "session_id": "browser", "params": {"function_calling": "native"},
+    }
     original_metadata = copy.deepcopy(metadata)
     loaded_models, terminal_models, agents_models, payloads = [], [], [], []
     selections = []

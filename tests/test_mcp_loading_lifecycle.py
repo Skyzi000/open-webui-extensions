@@ -186,7 +186,8 @@ async def test_loader_cancellation_closes_acquired_mcp_clients(monkeypatch, mcp_
 
     async def acquire():
         return await tool_loader.build_tools_dict(
-            request=SimpleNamespace(), model={"id": "model"}, metadata={},
+            request=SimpleNamespace(), model={"id": "model"},
+            metadata={"session_id": "browser", "params": {"function_calling": "native"}},
             user=SimpleNamespace(id="user"), valves=SimpleNamespace(),
             extra_params={}, tool_id_list=["server:mcp:first", "server:mcp:second"],
             excluded_tool_ids=set(), resolved_terminal_id="terminal",

@@ -364,6 +364,7 @@ async def build_tools_dict(
                 *mcp_instructions,
             ]
 
+        extra_params["__nested_builtin_tools_enabled__"] = False
         try:
             features = metadata.get("features", {})
 
@@ -391,25 +392,41 @@ async def build_tools_dict(
                 )
             except (TypeError, ValueError):
                 supports_note_chat = False
-            if supports_note_chat:
+            version = core_version()
+            is_note_chat = False
+            chat_id = metadata.get("chat_id")
+            if chat_id and (supports_note_chat or version == (0, 11)):
                 from open_webui.models.chats import Chats
                 from open_webui.utils.chat_id import is_saved_chat_id
 
-                chat_id = metadata.get("chat_id")
                 read_chat = getattr(Chats, "get_chat_metadata_by_id", Chats.get_chat_by_id)
                 chat = await read_chat(chat_id) if is_saved_chat_id(chat_id) else None
-                builtin_kwargs["is_note_chat"] = bool(
+                is_note_chat = bool(
                     chat
                     and (chat.meta or {}).get("internal") is True
                     and (chat.meta or {}).get("type") == "note"
                 )
+            if supports_note_chat:
+                builtin_kwargs["is_note_chat"] = is_note_chat
 
-            all_builtin_tools = await maybe_await(get_builtin_tools(**builtin_kwargs))
+            use_builtin_tools = is_note_chat or (
+                (
+                    metadata.get("params", {}).get("function_calling") == "native"
+                    if version < (0, 10)
+                    else bool(metadata.get("session_id"))
+                    and metadata.get("params", {}).get("function_calling") != "legacy"
+                )
+                and (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get("builtin_tools", True)
+            )
+            extra_params["__nested_builtin_tools_enabled__"] = use_builtin_tools
+            all_builtin_tools = (
+                await maybe_await(get_builtin_tools(**builtin_kwargs)) if use_builtin_tools else {}
+            )
 
             disabled_builtin_tools: set = set()
             # Core before 0.12.0 keeps a single browser event callback and no
             # call timeout, so concurrent ask_user prompts can wait forever.
-            if core_version() < (0, 12):
+            if version < (0, 12):
                 disabled_builtin_tools.update(BUILTIN_TOOL_CATEGORIES["user_input"])
             for valve_field, category in VALVE_TO_CATEGORY.items():
                 if not getattr(valves, valve_field, True):

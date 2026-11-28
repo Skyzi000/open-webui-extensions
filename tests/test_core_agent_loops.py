@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 from core_features import (
     CONNECTIONS_SETTING, ID_KEY, ID_PREFIX, helper, machines, make_user, needs_arena_models, needs_direct_connections,
+    needs_builtin_native_gate, needs_builtin_note_gate, needs_builtin_session_gate,
     needs_last_tool_result, needs_machines, needs_no_direct_connections, needs_reasoning_field, needs_router_models,
     needs_send_message, needs_tether_models, needs_users_tools, needs_video_tools, needs_visualizations,
     patch_core_machines,
@@ -673,6 +674,7 @@ async def run_entry(
             "__metadata__": parent_metadata if parent_metadata is not None else {
                 "model_id": "parent", "files": None, "tool_ids": ["regular"], "features": {"voice": True},
                 "chat_id": "local:entry", "session_id": "browser", "tool_servers": [],
+                "params": {"function_calling": "native"},
             },
             "__messages__": [
                 {"role": "system", "content": f"Be brief.\n\n{skill_context}"}, {"role": "user", "content": "Hi"},
@@ -2553,6 +2555,7 @@ async def test_children_get_no_skills_when_skills_are_turned_off(monkeypatch, en
 ENTRY_METADATA = {
     "model_id": "parent", "files": None, "tool_ids": ["regular"], "chat_id": "local:entry",
     "session_id": "browser", "tool_servers": [],
+    "params": {"function_calling": "native"},
 }
 needs_display_file = pytest.mark.skipif(
     not hasattr(builtin, "display_file"), reason="Core before 0.12.5 has no builtin display_file"
@@ -2561,6 +2564,108 @@ needs_display_file = pytest.mark.skipif(
 
 def child_model(**meta):
     return {"id": "child", "owned_by": "openai", "info": {"meta": meta, "params": {}}}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("withheld", [
+    "capability", "legacy",
+    pytest.param("session", marks=needs_builtin_session_gate),
+    pytest.param("implicit_mode", marks=needs_builtin_native_gate),
+])
+async def test_child_builtin_tools_follow_cores_outer_gate(monkeypatch, entry, withheld):
+    metadata = {
+        **ENTRY_METADATA,
+        "session_id": None if withheld == "session" else "browser",
+        "params": {} if withheld == "implicit_mode" else {
+            "function_calling": "legacy" if withheld == "legacy" else "native",
+        },
+    }
+    child = child_model(capabilities={"builtin_tools": withheld != "capability"})
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, parent_metadata=metadata, extra_models={"child": child},
+        valves={"ENABLE_TIME_TOOLS": True}, regular_tools=loop_tools,
+    )
+    children = [body for body in sent if body["model"] == "child" and body["metadata"]["task"] != "magi_arbitrator"]
+    assert children
+    assert all("ping" in body["tools"] or "submit_review" in body["tools"] for body in children)
+    assert all("get_current_timestamp" not in body["tools"] for body in children)
+
+
+@needs_builtin_note_gate
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_child_builtin_tools_keep_cores_note_chat_exception(monkeypatch, entry):
+    from open_webui.models.chats import Chats
+
+    async def get_chat(chat_id):
+        return SimpleNamespace(meta={"type": "note", "internal": chat_id == "note-chat"})
+
+    reader = "get_chat_metadata_by_id" if hasattr(Chats, "get_chat_metadata_by_id") else "get_chat_by_id"
+    monkeypatch.setattr(Chats, reader, get_chat)
+    metadata = {**ENTRY_METADATA, "session_id": None, "params": {"function_calling": "legacy"}}
+    child = child_model(capabilities={"builtin_tools": False})
+    has_time = []
+    for chat_id in ("note-chat", "ordinary-chat"):
+        sent, _, _ = await run_entry(
+            monkeypatch, entry, answer, parent_metadata={**metadata, "chat_id": chat_id},
+            extra_models={"child": child}, valves={"ENABLE_TIME_TOOLS": True},
+        )
+        children = [body for body in sent if body["model"] == "child" and body["metadata"]["task"] != "magi_arbitrator"]
+        assert children
+        has_time.append("get_current_timestamp" in children[0]["tools"])
+    assert has_time == [True, False]
+
+
+@pytest.mark.skipif(
+    not hasattr(importlib.import_module("open_webui.models.chats").Chats, "get_chat_metadata_by_id"),
+    reason="Core before 0.13.5 has no get_chat_metadata_by_id",
+)
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_child_note_check_reads_only_the_chat_metadata_as_core_does(monkeypatch, entry):
+    import uuid
+    from open_webui.models.chats import ChatForm, Chats
+    from open_webui.models.users import Users
+
+    if not await Users.get_user_by_id("files-user"):
+        await Users.insert_new_user("files-user", "Files User", "files@example.com", role="admin")
+    full_reads = []
+    get_chat = Chats.get_chat_by_id
+
+    async def record_full_read(chat_id, *args, **kwargs):
+        full_reads.append(chat_id)
+        return await get_chat(chat_id, *args, **kwargs)
+
+    monkeypatch.setattr(Chats, "get_chat_by_id", record_full_read)
+    metadata = {**ENTRY_METADATA, "session_id": None, "params": {"function_calling": "legacy"}}
+    child = child_model(capabilities={"builtin_tools": False})
+    has_time = []
+    for internal_meta in ({"internal": True, "type": "note"}, None):
+        chat = await Chats.insert_new_chat(
+            f"note-check-{uuid.uuid4()}", "files-user", ChatForm(chat={"history": {"messages": {}}}),
+            internal_meta=internal_meta,
+        )
+        try:
+            sent, _, _ = await run_entry(
+                monkeypatch, entry, answer, parent_metadata={**metadata, "chat_id": chat.id},
+                extra_models={"child": child}, valves={"ENABLE_TIME_TOOLS": True},
+            )
+        finally:
+            await Chats.delete_chat_by_id(chat.id)
+        children = [body for body in sent if body["model"] == "child" and body["metadata"]["task"] != "magi_arbitrator"]
+        assert children
+        has_time.append("get_current_timestamp" in children[0]["tools"])
+    assert has_time == [True, False]
+    assert full_reads == []
+
+
+@needs_core_skill_tools
+@pytest.mark.parametrize("entry", AGENT_MODULES[1:])
+async def test_child_builtin_tools_gate_also_blocks_legacy_view_skill_registration(monkeypatch, entry):
+    monkeypatch.delattr(builtin, "read_skill_file")
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, skill_context=SKILL_MANIFEST,
+        parent_metadata={**ENTRY_METADATA, "params": {"function_calling": "legacy"}},
+    )
+    assert sent and all("view_skill" not in body["tools"] for body in sent)
 
 
 def calls_in_order(*steps):
@@ -3639,6 +3744,23 @@ async def test_the_video_and_user_directory_tools_need_their_own_valve(monkeypat
             extra_models={"child": child_model()},
         )
         offered.append(any(tool in body["tools"] for body in sent))
+
+    assert offered == [True, False]
+
+
+@needs_video_tools
+async def test_sub_agent_video_valve_cannot_override_the_child_builtin_capability(monkeypatch):
+    offered = []
+    for capability in (True, False):
+        sent, _, _ = await run_entry(
+            monkeypatch, "sub_agent", answer,
+            settings={"video_generation.enable": True}, valves={"ENABLE_VIDEO_TOOLS": True},
+            parent_metadata={**ENTRY_METADATA, "features": {"video_generation": True}},
+            extra_models={"child": child_model(capabilities={"builtin_tools": capability})},
+        )
+        children = [body for body in sent if body["model"] == "child"]
+        assert children
+        offered.append(any("generate_video" in body["tools"] for body in children))
 
     assert offered == [True, False]
 

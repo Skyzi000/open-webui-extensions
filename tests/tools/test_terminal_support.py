@@ -20,6 +20,9 @@ import parallel_tools  # noqa: E402
 import sub_agent  # noqa: E402
 
 
+BUILTIN_CHAT = {"session_id": "browser", "params": {"function_calling": "native"}}
+
+
 def make_spec(*param_names: str) -> dict:
     return {
         "parameters": {
@@ -337,7 +340,7 @@ async def test_sub_agent_load_tools_without_terminal_symbol_keeps_builtin(
     valves = sub_agent.Tools().valves
     valves.ENABLE_TERMINAL_TOOLS = True
 
-    metadata = {"tool_ids": [], "features": {}, "terminal_id": "term-compat"}
+    metadata = {**BUILTIN_CHAT, "tool_ids": [], "features": {}, "terminal_id": "term-compat"}
     tools_dict, _ = await sub_agent.load_sub_agent_tools(
         request=dummy_request,
         user=SimpleNamespace(id="u1"),
@@ -720,7 +723,7 @@ async def test_sub_agent_terminal_error_does_not_skip_builtin(monkeypatch, dummy
     valves = sub_agent.Tools().valves
     valves.ENABLE_TERMINAL_TOOLS = True
 
-    metadata = {"tool_ids": [], "features": {}, "terminal_id": "term-fail"}
+    metadata = {**BUILTIN_CHAT, "tool_ids": [], "features": {}, "terminal_id": "term-fail"}
     tools_dict, _ = await sub_agent.load_sub_agent_tools(
         request=dummy_request,
         user=SimpleNamespace(id="u1"),
@@ -1158,7 +1161,7 @@ async def test_multi_model_council_without_terminal_symbol_keeps_builtin(
     valves = multi_model_council.Tools().valves
     valves.ENABLE_TERMINAL_TOOLS = True
 
-    metadata = {"tool_ids": [], "features": {}, "terminal_id": "term-council-compat"}
+    metadata = {**BUILTIN_CHAT, "tool_ids": [], "features": {}, "terminal_id": "term-council-compat"}
     tools_dict, _ = await multi_model_council.build_tools_dict(
         request=dummy_request,
         model={},
@@ -1431,7 +1434,7 @@ async def test_magi_build_tools_dict_without_terminal_symbol_keeps_builtin(
     monkeypatch.setattr(ow_tools, "get_builtin_tools", fake_get_builtin_tools)
     monkeypatch.delattr(ow_tools, "get_terminal_tools", raising=False)
 
-    metadata = {"tool_ids": [], "features": {}, "terminal_id": "term-magi-compat"}
+    metadata = {**BUILTIN_CHAT, "tool_ids": [], "features": {}, "terminal_id": "term-magi-compat"}
     tools_dict, _ = await magi_decision_support.build_tools_dict(
         request=dummy_request,
         model={},
@@ -2559,7 +2562,7 @@ async def test_build_tools_dict_offers_ask_user_from_core_0_12(
     tools_dict, _ = await sub_agent.build_tools_dict(
         request=dummy_request,
         model={},
-        metadata={"features": {}},
+        metadata={**BUILTIN_CHAT, "features": {}},
         user=SimpleNamespace(id="u1"),
         valves=sub_agent.Tools().valves,
         extra_params={},
@@ -2663,7 +2666,7 @@ async def test_build_tools_dict_filters_view_file_by_source_category(
     tools_dict, _ = await sub_agent.build_tools_dict(
         request=dummy_request,
         model=model,
-        metadata={"features": {}},
+        metadata={**BUILTIN_CHAT, "features": {}},
         user=SimpleNamespace(id="u1"),
         valves=SimpleNamespace(
             ENABLE_FILE_TOOLS=files_enabled,
@@ -2802,7 +2805,7 @@ async def test_build_tools_dict_classifies_note_knowledge_by_core_capability(
 
     note = {"type": "note", "id": "attached-note"}
     model = {"info": {"meta": {"capabilities": {"file_context": False}}}}
-    metadata = {"features": {}}
+    metadata = {**BUILTIN_CHAT, "features": {}}
     if source == "model":
         model["info"]["meta"]["knowledge"] = [note]
     elif source == "folder":

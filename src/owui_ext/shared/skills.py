@@ -381,7 +381,7 @@ async def register_view_skill(
         from open_webui.tools import builtin
 
         # Core 0.12.0+ registers skill tools in get_builtin_tools per model.
-        if hasattr(builtin, "read_skill_file"):
+        if hasattr(builtin, "read_skill_file") or not extra_params["__nested_builtin_tools_enabled__"]:
             return
         view_skill = builtin.view_skill
         from open_webui.utils.tools import (

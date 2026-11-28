@@ -2,7 +2,7 @@
 title: LLM Review
 description: Run a collaborative writing process where multiple persona agents each produce a distinct, original draft — drafting independently, reviewing peers, and revising their own draft across multiple rounds. Returns one divergent draft per persona rather than a merged output. Independent implementation inspired by arXiv:2601.08003 "LLM Review".
 author: https://github.com/skyzi000
-version: 0.5.23
+version: 0.5.24
 license: MIT
 required_open_webui_version: 0.7.0
 """
@@ -831,7 +831,7 @@ async def register_view_skill(
         from open_webui.tools import builtin
 
         # Core 0.12.0+ registers skill tools in get_builtin_tools per model.
-        if hasattr(builtin, "read_skill_file"):
+        if hasattr(builtin, "read_skill_file") or not extra_params["__nested_builtin_tools_enabled__"]:
             return
         view_skill = builtin.view_skill
         from open_webui.utils.tools import (
@@ -3615,6 +3615,7 @@ async def build_tools_dict(
                 *mcp_instructions,
             ]
 
+        extra_params["__nested_builtin_tools_enabled__"] = False
         try:
             features = metadata.get("features", {})
 
@@ -3642,25 +3643,41 @@ async def build_tools_dict(
                 )
             except (TypeError, ValueError):
                 supports_note_chat = False
-            if supports_note_chat:
+            version = core_version()
+            is_note_chat = False
+            chat_id = metadata.get("chat_id")
+            if chat_id and (supports_note_chat or version == (0, 11)):
                 from open_webui.models.chats import Chats
                 from open_webui.utils.chat_id import is_saved_chat_id
 
-                chat_id = metadata.get("chat_id")
                 read_chat = getattr(Chats, "get_chat_metadata_by_id", Chats.get_chat_by_id)
                 chat = await read_chat(chat_id) if is_saved_chat_id(chat_id) else None
-                builtin_kwargs["is_note_chat"] = bool(
+                is_note_chat = bool(
                     chat
                     and (chat.meta or {}).get("internal") is True
                     and (chat.meta or {}).get("type") == "note"
                 )
+            if supports_note_chat:
+                builtin_kwargs["is_note_chat"] = is_note_chat
 
-            all_builtin_tools = await maybe_await(get_builtin_tools(**builtin_kwargs))
+            use_builtin_tools = is_note_chat or (
+                (
+                    metadata.get("params", {}).get("function_calling") == "native"
+                    if version < (0, 10)
+                    else bool(metadata.get("session_id"))
+                    and metadata.get("params", {}).get("function_calling") != "legacy"
+                )
+                and (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get("builtin_tools", True)
+            )
+            extra_params["__nested_builtin_tools_enabled__"] = use_builtin_tools
+            all_builtin_tools = (
+                await maybe_await(get_builtin_tools(**builtin_kwargs)) if use_builtin_tools else {}
+            )
 
             disabled_builtin_tools: set = set()
             # Core before 0.12.0 keeps a single browser event callback and no
             # call timeout, so concurrent ask_user prompts can wait forever.
-            if core_version() < (0, 12):
+            if version < (0, 12):
                 disabled_builtin_tools.update(BUILTIN_TOOL_CATEGORIES["user_input"])
             for valve_field, category in VALVE_TO_CATEGORY.items():
                 if not getattr(valves, valve_field, True):
