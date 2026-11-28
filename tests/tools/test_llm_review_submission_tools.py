@@ -12,8 +12,7 @@ channel (no string escaping needed). These tests cover:
 - spec shape per phase (compose vs revise, with/without sources)
 - capture box is populated when the tool is invoked
 - ``extract_submission_payload`` gates on a non-empty primary key
-- ``_parse_agent_status`` collapses the Executing/returned status pair
-  into a single "submitted" info card and drops the echo line
+- ``_parse_agent_status`` classifies submission starts and results
 - ``run_agent_loop`` exits immediately after a submission tool fires
   (no extra LLM round, iteration counter matches expectation)
 """
@@ -156,7 +155,7 @@ def test_extract_submission_payload_requires_nonempty_primary_key():
 def test_parse_agent_status_collapses_submit_draft_initial():
     desc = '[Writer] Executing submit_draft({"draft": "hello", "approach": "brief"})'
     parsed = llm_review._parse_agent_status("Writer", desc)
-    assert parsed == {"kind": "info", "text": "Draft submitted"}
+    assert parsed == {"kind": "executing", "name": "submit_draft", "submission": "Draft"}
 
 
 def test_parse_agent_status_collapses_submit_draft_revised():
@@ -168,25 +167,23 @@ def test_parse_agent_status_collapses_submit_draft_revised():
     }
     desc = f"[Writer] Executing submit_draft({json.dumps(payload)})"
     parsed = llm_review._parse_agent_status("Writer", desc)
-    assert parsed == {"kind": "info", "text": "Revised draft submitted"}
+    assert parsed == {"kind": "executing", "name": "submit_draft", "submission": "Revised draft"}
 
 
 def test_parse_agent_status_collapses_submit_review():
     desc = '[Reviewer] Executing submit_review({"key_feedback": "Strong opening"})'
     parsed = llm_review._parse_agent_status("Reviewer", desc)
-    assert parsed == {"kind": "info", "text": "Review submitted"}
+    assert parsed == {"kind": "executing", "name": "submit_review", "submission": "Review"}
 
 
-def test_parse_agent_status_drops_submit_draft_returned():
-    # The matching Executing line was already rendered as an info card —
-    # dropping the returned: echo avoids a redundant line right below it.
+def test_parse_agent_status_classifies_submit_draft_result():
     desc = "[Writer] submit_draft returned: submit_draft received. End your turn now."
-    assert llm_review._parse_agent_status("Writer", desc) is None
+    assert llm_review._parse_agent_status("Writer", desc)["kind"] == "result"
 
 
-def test_parse_agent_status_drops_submit_review_returned():
+def test_parse_agent_status_classifies_submit_review_result():
     desc = "[Reviewer] submit_review returned: submit_review received."
-    assert llm_review._parse_agent_status("Reviewer", desc) is None
+    assert llm_review._parse_agent_status("Reviewer", desc)["kind"] == "result"
 
 
 def test_parse_agent_status_keeps_regular_tool_executing():
@@ -250,7 +247,7 @@ def test_build_tool_call_status_description_strips_submit_draft_payload():
     assert "y" * 5_000 not in desc
     assert len(desc) < 200
     parsed = llm_review._parse_agent_status("Writer", desc)
-    assert parsed == {"kind": "info", "text": "Draft submitted"}
+    assert parsed == {"kind": "executing", "name": "submit_draft", "submission": "Draft"}
 
 
 def test_build_tool_call_status_description_strips_submit_draft_revise_payload():
@@ -269,7 +266,7 @@ def test_build_tool_call_status_description_strips_submit_draft_revise_payload()
     assert "a" * 2_000 not in desc
     assert len(desc) < 200
     parsed = llm_review._parse_agent_status("Writer", desc)
-    assert parsed == {"kind": "info", "text": "Revised draft submitted"}
+    assert parsed == {"kind": "executing", "name": "submit_draft", "submission": "Revised draft"}
 
 
 def test_build_tool_call_status_description_strips_submit_review_payload():
@@ -280,7 +277,7 @@ def test_build_tool_call_status_description_strips_submit_review_payload():
     assert huge_feedback not in desc
     assert len(desc) < 200
     parsed = llm_review._parse_agent_status("Critic", desc)
-    assert parsed == {"kind": "info", "text": "Review submitted"}
+    assert parsed == {"kind": "executing", "name": "submit_review", "submission": "Review"}
 
 
 def test_build_tool_call_status_description_keeps_regular_tool_args():
@@ -300,7 +297,7 @@ def test_build_tool_call_status_description_handles_malformed_args():
     )
     assert "not json" not in desc
     parsed = llm_review._parse_agent_status("Writer", desc)
-    assert parsed == {"kind": "info", "text": "Draft submitted"}
+    assert parsed == {"kind": "executing", "name": "submit_draft", "submission": "Draft"}
 
 
 # ---------------------------------------------------------------------------

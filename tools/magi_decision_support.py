@@ -1,7 +1,7 @@
 """
 title: MAGI decision support
 author: https://github.com/skyzi000
-version: 0.2.27
+version: 0.2.28
 license: MIT
 required_open_webui_version: 0.7.0
 
@@ -35,7 +35,7 @@ import copy
 import inspect
 import logging
 import random
-from typing import Any
+from typing import Any, Iterable
 from fastapi import Request
 from starlette.datastructures import State
 _inlet_filters_log = logging.getLogger("owui_ext.shared.inlet_filters")
@@ -59,15 +59,46 @@ async def _inlet_filters_maybe_await(value: Any) -> Any:
     return value
 
 
+def task_route_messages(task_text: str, outputs: Iterable[str] = ()) -> list[dict]:
+    """The messages a router reads for one task, in Core's task-body shape: the user text, then each model response the request carries."""
+    return [
+        {"role": "user", "content": task_text},
+        *({"role": "assistant", "content": output} for output in outputs if output),
+    ]
+
+
+async def route_router_model(request: Request, router: dict, user: Any, messages: list | None) -> tuple[str, dict]:
+    """Pick a router model's target once, on the loop's own request."""
+    from fastapi import HTTPException
+    from open_webui.utils.router_models import resolve_router_model
+
+    selected_id, _strategy = await resolve_router_model(router["id"], {"messages": list(messages or [])}, user)
+    selected = request.app.state.MODELS.get(selected_id)
+    if not selected:
+        raise HTTPException(status_code=404, detail="Model not found")
+    return selected_id, selected
+
+
+async def _user_model(request: Request, user: Any, model_id: str) -> dict:
+    """The user's own model reached through their Tether (Core 0.13.4+), which shared models win over."""
+    try:
+        from open_webui.routers.openai import get_tether_model
+    except ImportError:
+        return {}
+    return await get_tether_model(request, user, model_id) or {}
+
+
 async def resolve_model_filter_pipeline(
     apply_filters: bool,
     request: Request,
     model_id: str,
     enabled_filter_ids: list[str] | None,
-) -> dict[str, Any] | None:
+    user: Any,
+    route_messages: list,
+) -> dict[str, Any]:
     """Resolve one nested model route and isolate its cached filter Valves."""
     request_state = getattr(request, "state", None)
-    direct_model = getattr(request_state, "model", None)
+    direct_model: Any = getattr(request_state, "model", None)
     server_models = request.app.state.MODELS
     is_direct_target = bool(
         getattr(request_state, "direct", False)
@@ -78,8 +109,12 @@ async def resolve_model_filter_pipeline(
     # Core gives the request-scoped Direct model precedence over a server
     # model with the same ID. Otherwise resolve Arena before filters so one
     # logical agent loop keeps the same child for every provider call.
-    model = direct_model if is_direct_target else server_models.get(model_id, {})
-    if not is_direct_target and model.get("owned_by") == "arena":
+    model = direct_model if is_direct_target else server_models.get(model_id) or await _user_model(
+        request, user, model_id
+    )
+    if not is_direct_target and model.get("owned_by") == "router":
+        model_id, model = await route_router_model(request, model, user, route_messages)
+    elif not is_direct_target and model.get("owned_by") == "arena":
         candidate_ids = model.get("info", {}).get("meta", {}).get("model_ids")
         filter_mode = model.get("info", {}).get("meta", {}).get("filter_mode")
         if candidate_ids and filter_mode == "exclude":
@@ -347,10 +382,13 @@ def _append_tool_server_prompts(form_data: dict, extra_params: dict) -> dict:
         for message in messages
     ):
         try:
-            from open_webui.utils.terminals import add_terminal_agents_md
+            from open_webui.utils.machines import add_machine_agents_md as add_terminal_agents_md
         except ImportError:
-            pass  # Older Core versions do not support terminal AGENTS.md.
-        else:
+            try:
+                from open_webui.utils.terminals import add_terminal_agents_md
+            except ImportError:
+                add_terminal_agents_md = None  # Older Core versions do not support terminal AGENTS.md.
+        if add_terminal_agents_md is not None:
             messages = add_terminal_agents_md(messages, agents_md)
     form_data["messages"] = messages
     return form_data
@@ -579,6 +617,18 @@ def extract_user_skill_tags(messages: Optional[list]) -> list[str]:
     return _extract_from_system_messages(messages, _find_skill_tags_in_text)
 
 
+_MACHINE_SKILL_PREFIXES = ("machine:", "terminal:")
+
+
+def _machine_skill_prefix() -> str:
+    """The prefix of machine skill IDs: ``machine:`` from Core 0.13.5, ``terminal:`` before."""
+    try:
+        from open_webui.utils.machines import MACHINE_PREFIX
+    except ImportError:
+        return "terminal:"
+    return MACHINE_PREFIX
+
+
 def _skill_ids_in(skills: list[str]) -> set[str]:
     ids = set()
     for skill in skills:
@@ -588,7 +638,7 @@ def _skill_ids_in(skills: list[str]) -> set[str]:
         match = re.match(r'<skill (?:id="([^"]+)"|name="([^"]*)")', skill)
         if match:
             # Core inlines terminal skills without an id attribute.
-            ids.add(match.group(1) or f'terminal:{quote(match.group(2), safe="")}')
+            ids.add(match.group(1) or f'{_machine_skill_prefix()}{quote(match.group(2), safe="")}')
     return ids
 
 
@@ -605,12 +655,18 @@ async def _core_inline_skill_tags(
         from fastapi import HTTPException
         from open_webui.models.skills import Skills, get_skill_snapshot
         from open_webui.utils.skill_files import format_skill_content, skill_overview
+    except ImportError:
+        return None
+    try:
+        from open_webui.utils.machines import (
+            format_machine_skill_context as format_terminal_skill_context,
+            get_machine_skill as get_terminal_skill,
+        )
+    except ImportError:
         from open_webui.utils.terminals import (
             format_terminal_skill_context,
             get_terminal_skill,
         )
-    except ImportError:
-        return None
     from urllib.parse import unquote
 
     user = extra_params.get("__user__") or {}
@@ -618,7 +674,7 @@ async def _core_inline_skill_tags(
     context = metadata.get("chat_context") or {}
     metadata["chat_context"] = context
     skill_versions = context.setdefault("skill_versions", {})
-    db_ids = [sid for sid in skill_ids if not sid.startswith("terminal:")]
+    db_ids = [sid for sid in skill_ids if not sid.startswith(_MACHINE_SKILL_PREFIXES)]
     skills = (
         {skill.id: skill for skill in await Skills.get_skills(user_id=user.get("id"), ids=db_ids)}
         if db_ids
@@ -656,15 +712,16 @@ async def _core_inline_skill_tags(
             f'<skill id="{skill.id}" name="{skill.name}">\n'
             f"{format_skill_content(overview, skill.id, False)}{hint}\n</skill>"
         )
-    if metadata.get("terminal_id"):
+    if metadata.get("machine_id") or metadata.get("terminal_id"):
         for sid in skill_ids:
-            if not sid.startswith("terminal:"):
+            prefix = next((prefix for prefix in _MACHINE_SKILL_PREFIXES if sid.startswith(prefix)), None)
+            if prefix is None:
                 continue
             loaded = await get_terminal_skill(
                 request,
                 user,
                 metadata,
-                unquote(sid.removeprefix("terminal:")),
+                unquote(sid[len(prefix):]),
                 extra_params,
                 overview=True,
                 tools_enabled=False,
@@ -733,12 +790,22 @@ async def _add_hidden_skills(
         else set(metadata.get("skill_ids") or []) | mentioned
     )
     manifest = next((skill for skill in skills if skill.startswith(_SKILLS_MANIFEST_START)), "")
+    if manifest and _last_tool_result(messages, "list_available_skills") == manifest:
+        manifest = ""
     output = hidden_tool_result("list_available_skills", manifest) if manifest else []
     output += await preload_skills(messages, activated & _skill_ids_in(skills), view_skill)
     if not output:
         return messages
     reasoning_format = get_reasoning_format(extra_params.get("__model__") or {})
     return [*messages, *convert_output_to_messages(output, raw=True, reasoning_format=reasoning_format)]
+
+
+def _last_tool_result(messages: list, name: str) -> Optional[str]:
+    try:
+        from open_webui.utils.misc import get_last_tool_result
+    except ImportError:
+        return None
+    return get_last_tool_result(messages, name)
 
 
 def isolate_chat_context(metadata: Optional[dict]) -> dict:
@@ -824,7 +891,7 @@ _tool_execution_log = logging.getLogger("owui_ext.shared.tool_execution")
 _core_process_tool_result = None
 _INCOMPLETE_FINISH_REASONS = {"length", "content_filter", "incomplete", "failed"}
 _NOT_APPROVED = "Error: tool call was not approved."
-_REPLAYED_REASONING_KEYS = ("thinking", "reasoning_content", "reasoning_details")
+_REPLAYED_REASONING_KEYS = ("thinking", "reasoning_content", "reasoning", "reasoning_details")
 
 
 @dataclass
@@ -927,12 +994,22 @@ async def model_reviews_approval(metadata: Optional[dict]) -> bool:
     )
 
 
-def add_approval_review(tools: dict, own_tools, listed: Optional[dict]) -> dict:
-    """Add Core's ``__approval__`` argument to the loop's tools, and to the *listed* ones Tool Search returns."""
+async def model_shows_tool_labels() -> bool:
+    try:
+        from open_webui.models.config import Config
+        from open_webui.utils.tool_calling import add_tool_call_metadata  # noqa: F401
+    except ImportError:
+        return False
+    return bool(await Config.get("chat.tool_call_labels.enable", False))
+
+
+def add_loop_tool_call_metadata(
+    tools: dict, own_tools, listed: Optional[dict], *, approval: bool, labels: bool, language: str
+) -> dict:
     from open_webui.utils.tool_calling import add_tool_call_metadata
 
     reviewed = {name: tool for name, tool in tools.items() if name not in own_tools}
-    add_tool_call_metadata(reviewed, approval=True)
+    add_tool_call_metadata(reviewed, approval=approval, labels=labels, language=language)
     if isinstance(listed, dict):
         listed.update({name: reviewed[name] for name in listed if name in reviewed})
     return {**tools, **reviewed}
@@ -1079,6 +1156,17 @@ def order_file_events(event_emitter: Optional[Callable], metadata: Optional[dict
 
     async def emit(event_data):
         event_type = event_data.get("type") if isinstance(event_data, dict) else None
+        if event_type in ("source", "citation"):
+            task = asyncio.current_task()
+            # Nested emitters for the same reply forward within the task holding its lock.
+            if vars(lock).get("source_event_task") is task:
+                return await event_emitter(event_data)
+            async with lock:
+                vars(lock)["source_event_task"] = task
+                try:
+                    return await event_emitter(event_data)
+                finally:
+                    del vars(lock)["source_event_task"]
         if not (event_type == "files" or (event_type == "chat:message:files" and event_data.get(_ALREADY_SAVED))):
             return await event_emitter(event_data)
         data = event_data.get("data") or {}
@@ -1104,11 +1192,15 @@ _ALREADY_SAVED = "already_saved"
 
 
 def mark_saved_image_files(event_emitter: Optional[Callable], tool: dict, tool_name: str) -> Optional[Callable]:
-    """Mark the file list Core's image tools send after saving, so ``order_file_events`` shows the reply's current list.
+    """Mark the file list Core's image and video tools send after saving, so ``order_file_events`` shows the reply's current list.
 
     Core ignores the extra key, so an emitter without ``order_file_events`` handles the event as sent.
     """
-    if not (callable(event_emitter) and tool.get("type") == "builtin" and tool_name in ("generate_image", "edit_image")):
+    if not (
+        callable(event_emitter)
+        and tool.get("type") == "builtin"
+        and tool_name in ("generate_image", "edit_image", "generate_video")
+    ):
         return event_emitter
 
     async def emit(event_data):
@@ -1145,17 +1237,7 @@ def _normalize_user(user: Any) -> Any:
     return user
 
 
-async def process_tool_result(
-    *,
-    tool_function_name: str = "tool",
-    tool_type: str,
-    tool_result: Any,
-    direct_tool: bool = False,
-    request: Optional[Request] = None,
-    metadata: Optional[dict] = None,
-    user: Any = None,
-) -> tuple[Any, list, list]:
-    """Process tool result into (payload, files, embeds) using core."""
+def _core_tool_result_processor() -> Callable:
     global _core_process_tool_result
     if _core_process_tool_result is None:
         try:
@@ -1167,14 +1249,34 @@ async def process_tool_result(
         if not callable(fn):
             raise RuntimeError("Open WebUI process_tool_result helper is not callable")
         _core_process_tool_result = fn
+    return _core_process_tool_result
 
+
+def core_runs_direct_tools() -> bool:
+    """Whether Core still runs the tools of the browser's Direct connections, which 0.13.4 replaced with Tether."""
+    import inspect
+
+    return "direct_tool" in inspect.signature(_core_tool_result_processor()).parameters
+
+
+async def process_tool_result(
+    *,
+    tool_function_name: str = "tool",
+    tool_type: str,
+    tool_result: Any,
+    direct_tool: bool = False,
+    request: Optional[Request] = None,
+    metadata: Optional[dict] = None,
+    user: Any = None,
+) -> tuple[Any, list, list]:
+    """Process tool result into (payload, files, embeds) using core."""
     return await _maybe_await(
-        _core_process_tool_result(
+        _core_tool_result_processor()(
             request,
             tool_function_name,
             tool_result,
             tool_type,
-            direct_tool=direct_tool,
+            **({"direct_tool": direct_tool} if core_runs_direct_tools() else {}),
             metadata=metadata if isinstance(metadata, dict) else {},
             user=_normalize_user(user),
         )
@@ -1231,10 +1333,12 @@ def structure_terminal_file_tool_result(
     tool: dict,
     metadata: Optional[dict],
 ) -> Any:
-    """Apply Core's structured ``display_file`` result when available."""
+    """Apply Core's structured ``display_file`` result when available (named for terminals before Core 0.13.5)."""
     from open_webui.utils import middleware as middleware_utils
 
-    builder = getattr(middleware_utils, "build_terminal_file_tool_result", None)
+    builder = getattr(middleware_utils, "build_machine_file_tool_result", None) or getattr(
+        middleware_utils, "build_terminal_file_tool_result", None
+    )
     if not callable(builder):
         return tool_result
     structured_result = builder(
@@ -1265,7 +1369,7 @@ async def execute_direct_tool_call(
             "type": "execute:tool",
             "data": {
                 "id": str(uuid.uuid4()),
-                "name": tool_function_name,
+                "name": tool.get("original_name") or tool_function_name,
                 "params": tool_function_params,
                 "server": tool.get("server", {}),
                 "session_id": session_id,
@@ -1369,6 +1473,65 @@ async def emit_terminal_tool_event(
         )
 
 
+def reply_citation_metadata(metadata: Optional[dict]) -> dict:
+    if metadata is None:
+        return {}
+    try:
+        from open_webui.utils.middleware import get_citation_ids
+    except ImportError:
+        return metadata
+    if callable(get_citation_ids):
+        metadata.setdefault("citation_source_ids", {})
+    return metadata
+
+
+async def cite_tool_result(
+    name: str,
+    params: dict,
+    result: str,
+    tool: dict,
+    extra_params: dict,
+    event_emitter: Optional[Callable],
+) -> str:
+    """Show *result*'s citation sources and return what the model reads, numbered in the reply's sequence on Core 0.13.5+."""
+    from open_webui.utils import middleware
+
+    metadata = extra_params.get("__metadata__")
+    try:
+        if hasattr(middleware, "get_citation_ids") and isinstance(metadata, dict):
+            from open_webui.utils.misc import get_last_user_message
+
+            model = extra_params.get("__model__") or {}
+            if not (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get("citations", True):
+                source_ids = metadata.setdefault("citation_source_ids", {})
+                for source in middleware.get_citation_source_from_tool_result(name, params, result, tool.get("tool_id", "")):
+                    middleware.get_citation_ids(source, source_ids)
+                    if event_emitter:
+                        await event_emitter({"type": "source", "data": source})
+                return middleware.tool_result_content(result)
+            return await middleware.tool_result_with_citations(
+                name,
+                params,
+                result,
+                tool,
+                model,
+                metadata.setdefault("citation_source_ids", {}),
+                get_last_user_message(extra_params.get("__messages__") or []),
+                event_emitter,
+            )
+        if event_emitter:
+            for source in middleware.get_citation_source_from_tool_result(
+                tool_name=name,
+                tool_params=params,
+                tool_result=result,
+                tool_id=tool.get("tool_id", ""),
+            ):
+                await event_emitter({"type": "source", "data": source})
+    except Exception as exc:
+        _tool_execution_log.warning(f"Error extracting citation sources from {name}: {exc}")
+    return result
+
+
 def filter_tool_arguments(tool: dict, arguments: dict) -> dict:
     """Keep the *arguments* *tool*'s spec lists, as Core does; MCP servers validate their own."""
     if tool.get("type") == "mcp":
@@ -1436,6 +1599,9 @@ def assistant_turn(message: dict, content: Any, tool_calls: Optional[list], extr
     )
     if replayed:
         turn.update({key: replayed[0][key] for key in _REPLAYED_REASONING_KEYS if key in replayed[0]})
+        # Core 0.13.4+ sends a tool-call-only turn without text as null content.
+        if tool_calls and not content and replayed[0].get("content") is None:
+            turn["content"] = None
     return turn
 
 
@@ -1473,6 +1639,24 @@ def quote_arguments_core_raises_on(function: dict) -> None:
         pass
     except TypeError:
         function["arguments"] = json.dumps(function["arguments"])
+
+
+def tool_call_labels(tool: Optional[dict], arguments: Any) -> Optional[dict]:
+    """The running and completed labels a model gave a call of *tool*, as Core 0.13.1+ reads them."""
+    calling = _core_tool_calling()
+    if calling is None or not isinstance(tool, dict) or not tool.get("display_labels"):
+        return None
+    item: dict[str, Any] = {"name": "", "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)}
+    quote_arguments_core_raises_on(item)
+    if calling.prepare_tool_call(item, tool.get("spec", {}).get("parameters"), display_labels=True):
+        return None
+    return item.get("display_labels")
+
+
+def tool_call_failed(state: Optional[ToolCallState], recorded_before: int, content: Any) -> bool:
+    """Whether Core shows a finished call as failed: a call it recorded failed, or a result reading as an error."""
+    recorded = state.history[recorded_before:] if state is not None else []
+    return any(item.get("status") == "failed" for item in recorded) or _is_tool_result_error(content)
 
 
 def _record_call(state: Optional[ToolCallState], item: dict) -> Optional[str]:
@@ -1759,23 +1943,15 @@ async def _execute_single_call(
         except Exception:
             tool_result = str(tool_result)
 
-    if event_emitter and tool_result and tool_function_name in CITATION_TOOLS:
-        try:
-            from open_webui.utils.middleware import get_citation_source_from_tool_result
-
-            tool_id = tools_dict.get(tool_function_name, {}).get("tool_id", "")
-            citation_sources = get_citation_source_from_tool_result(
-                tool_name=tool_function_name,
-                tool_params=tool_function_params,
-                tool_result=tool_result,
-                tool_id=tool_id,
-            )
-            for source in citation_sources:
-                await event_emitter({"type": "source", "data": source})
-        except Exception as exc:
-            _tool_execution_log.warning(
-                f"Error extracting citation sources from {tool_function_name}: {exc}"
-            )
+    if tool_result and tool_function_name in CITATION_TOOLS:
+        tool_result = await cite_tool_result(
+            tool_function_name,
+            tool_function_params,
+            tool_result,
+            tools_dict.get(tool_function_name, {}),
+            extra_params,
+            event_emitter,
+        )
 
     if tool_result_images and not vision:
         tool_result += "\n[image]" * len(tool_result_images)
@@ -1920,6 +2096,53 @@ def core_chat_completion(extra_params: dict):
     return send
 
 
+def core_final_answer_payload():
+    """Core's ``final_answer_payload`` where it keeps the request's tools and turns their calls off (0.13.4+), or None."""
+    try:
+        from open_webui.utils.tool_calling import final_answer_payload
+    except ImportError:
+        return None
+    probe = [{"type": "function", "function": {"name": "probe"}}]
+    if final_answer_payload({"tools": probe, "messages": []}).get("tools") != probe:
+        return None
+    return final_answer_payload
+
+
+def _is_forced_function_call(value) -> bool:
+    if isinstance(value, dict):
+        return bool(value.get("name"))
+    if isinstance(value, str):
+        return value not in {"auto", "none"}
+    return False
+
+
+def final_answer_form(final_answer_payload, form_data: dict, instruction: str) -> dict:
+    """Shape *form_data* with Core's *final_answer_payload*, asking with *instruction* as the last user message."""
+    if form_data.get("tools"):
+        shaped = final_answer_payload(form_data)
+        form_data = {key: value for key, value in form_data.items() if key not in ("tools", "tool_choice")}
+        form_data.update({key: shaped[key] for key in ("tools", "tool_choice") if key in shaped})
+        if not form_data.get("functions"):
+            form_data.pop("function_call", None)
+        elif _is_forced_function_call(form_data.get("function_call")):
+            form_data["function_call"] = "none"
+    else:
+        form_data = strip_tool_request_keys(form_data)
+        form_data["tool_choice"] = final_answer_payload(form_data)["tool_choice"]
+    form_data["messages"] = [*form_data["messages"], {"role": "user", "content": instruction}]
+    return form_data
+
+
+def strip_empty_tool_request(form_data: dict, *, final_answer: bool) -> dict:
+    if (
+        not form_data.get("tools")
+        and (final_answer or not form_data.get("functions"))
+        and core_final_answer_payload() is not None
+    ):
+        return strip_tool_request_keys(form_data)
+    return form_data
+
+
 def own_metadata(metadata: dict) -> dict:
     """Copy inherited metadata so a nested request can change it without touching its parent."""
     import copy
@@ -1929,6 +2152,9 @@ def own_metadata(metadata: dict) -> dict:
         # Core keeps live objects (tool callables, MCP clients) in metadata.
         if key in ("tools", "mcp_clients"):
             owned[key] = dict(value) if isinstance(value, dict) else value
+            continue
+        if key == "citation_source_ids":
+            owned[key] = value
             continue
         try:
             owned[key] = copy.deepcopy(value)
@@ -1954,6 +2180,8 @@ class AgentRequests:
         extra_params: dict,
         custom_tools: list = (),
         always_loaded=(),
+        *,
+        display_labels: bool = False,
     ):
         metadata = extra_params.get("__metadata__")
         metadata = own_metadata(metadata) if isinstance(metadata, dict) else {}
@@ -1963,6 +2191,7 @@ class AgentRequests:
         self.metadata = metadata
         self.custom_tools = list(custom_tools)
         self.always_loaded = tuple(always_loaded)
+        self.display_labels = display_labels
         self.base: dict = {}
         self.chat_request = None
         self.tool_state = ToolCallState(
@@ -2005,9 +2234,15 @@ class AgentRequests:
             self.tools_dict, self.extra_params, self.always_loaded, filter_tools
         )
         review = self.tool_state.review_approval and await model_reviews_approval(self.metadata)
-        if review:
-            self.tools_dict = add_approval_review(
-                self.tools_dict, self.always_loaded, self.metadata.get("tools") if deferred else None
+        labels = self.display_labels and await model_shows_tool_labels()
+        if review or labels:
+            self.tools_dict = add_loop_tool_call_metadata(
+                self.tools_dict,
+                self.always_loaded,
+                self.metadata.get("tools") if deferred else None,
+                approval=review,
+                labels=labels,
+                language=(self.metadata.get("variables") or {}).get("{{USER_LANGUAGE}}") or "English",
             )
         if not deferred:
             # As with Tool Search, leave out the tools the loop handles itself (a submission ends it).
@@ -2038,7 +2273,9 @@ class AgentRequests:
         self,
         filter_pipeline,
         messages: list,
-        tools=...,
+        tools: Any = ...,
+        *,
+        final_answer: bool = False,
     ) -> dict:
         """Return the loop's next request; ``tools`` replaces the loop's tools when given."""
         import copy
@@ -2071,7 +2308,19 @@ class AgentRequests:
             self._filter_params(),
         )
         self._sync_model_id(form_data)
-        return form_data
+        return strip_empty_tool_request(form_data, final_answer=final_answer)
+
+    async def final_form(self, filter_pipeline, messages: list, instruction: str) -> dict:
+        """Return the loop's request for its final answer, without the loop's tools where Core's ``final_answer_payload`` drops them."""
+        final_answer_payload = core_final_answer_payload()
+        if final_answer_payload is None:
+            return await self.next_form(
+                filter_pipeline, [*messages, {"role": "user", "content": instruction}], tools=None
+            )
+        form_data = await self.next_form(
+            filter_pipeline, messages, tools=... if self.tools_param else None, final_answer=True
+        )
+        return final_answer_form(final_answer_payload, form_data, instruction)
 
     def _filter_params(self) -> dict:
         return {
@@ -2541,8 +2790,7 @@ async def resolve_mcp_tools(
                     ):
                         continue
 
-                    safe_prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", server_id)
-                    prefixed_name = f"{safe_prefix}_{tool_name}"
+                    prefixed_name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{server_id}_{tool_name}")
                     # Providers reject tool names over 64 characters.
                     if len(prefixed_name) > 64:
                         prefixed_name = (
@@ -2661,6 +2909,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
     "user_input": {"ask_user"},
     "web": {"search_web", "fetch_url"},
     "image": {"generate_image", "edit_image"},
+    "video": {"generate_video"},
     "files": {
         "list_chat_files",
         "query_chat_files",
@@ -2682,6 +2931,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
         "display_file",
     },
     "chat": {"search_chats", "view_chat"},
+    "users": {"search_users"},
     "memory": {
         "search_memories",
         "list_memory_paths",
@@ -2708,7 +2958,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
     "skills": {"view_skill", "read_skill_file", "grep_skill_files"},
     "skills_write": {"update_skill_files", "create_skill"},
     "tool_creation": {"create_tool"},
-    "subagents": {"delegate_task", "timer"},
+    "subagents": {"delegate_task", "timer", "send_message"},
     "tasks": {"create_tasks", "update_task"},
     "automations": {
         "create_automation",
@@ -2727,13 +2977,18 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
 }
 
 
+NESTED_EXCLUDED_BUILTIN_IDS: frozenset[str] = frozenset({"builtin:render_visualization"})
+
+
 VALVE_TO_CATEGORY: dict[str, str] = {
     "ENABLE_TIME_TOOLS": "time",
     "ENABLE_WEB_TOOLS": "web",
     "ENABLE_IMAGE_TOOLS": "image",
+    "ENABLE_VIDEO_TOOLS": "video",
     "ENABLE_FILE_TOOLS": "files",
     "ENABLE_KNOWLEDGE_TOOLS": "knowledge",
     "ENABLE_CHAT_TOOLS": "chat",
+    "ENABLE_USERS_TOOLS": "users",
     "ENABLE_MEMORY_TOOLS": "memory",
     "ENABLE_NOTES_TOOLS": "notes",
     "ENABLE_CHANNELS_TOOLS": "channels",
@@ -2897,13 +3152,26 @@ def spec_without_call_metadata(tool: dict) -> dict:
     return spec
 
 
+def _core_runs_direct_tools() -> bool:
+    import inspect
+
+    from open_webui.utils.middleware import process_tool_result
+
+    return "direct_tool" in inspect.signature(process_tool_result).parameters
+
+
 async def resolve_direct_tool_servers_from_request_and_metadata(
     *,
     request: Optional[Request],
     metadata: Optional[dict],
     debug: bool = False,
 ) -> list[dict]:
-    """Resolve direct tool servers using core-gated metadata as source of truth."""
+    """Resolve direct tool servers using core-gated metadata as source of truth.
+
+    Core 0.13.4 replaced the browser's Direct connections with Tether, so there are none to resolve on it.
+    """
+    if not _core_runs_direct_tools():
+        return []
     metadata_has_tool_servers = isinstance(metadata, dict) and "tool_servers" in metadata
     servers: list[dict] = []
     missing_prompts: list[tuple[dict, dict]] = []
@@ -3026,24 +3294,26 @@ async def resolve_terminal_id_from_request_and_metadata(
     metadata: Optional[dict],
     debug: bool = False,
 ) -> str:
-    """Resolve ``terminal_id`` preferring the request body over metadata.
-
-    Open WebUI puts the active terminal binding in the request body
-    (top-level ``terminal_id`` or nested ``metadata.terminal_id``) and
-    in the inlet ``metadata`` dict the plugin is invoked with. The
-    request body is the source of truth -- metadata can be stale when
-    the user just switched terminals -- so the body wins when both are
-    present.
-    """
+    """Use Core's resolved machine selection when present, including an empty selection."""
+    try:
+        from open_webui.utils.machines import normalize_machine_id
+    except ImportError:
+        normalize_machine_id = None
 
     def _normalize(value: Any) -> str:
         if not isinstance(value, str):
             return ""
         return value.strip()
 
-    metadata_terminal_id = ""
-    if isinstance(metadata, dict):
-        metadata_terminal_id = _normalize(metadata.get("terminal_id"))
+    def _machine_id(data: Any) -> str:
+        if not isinstance(data, dict):
+            return ""
+        return _normalize(data["machine_id"] if "machine_id" in data else data.get("terminal_id"))
+
+    core_key = "machine_id" if normalize_machine_id is not None else "terminal_id"
+    if isinstance(metadata, dict) and core_key in metadata:
+        return _normalize(metadata[core_key])
+    metadata_terminal_id = _machine_id(metadata)
 
     request_terminal_id = ""
     if request is not None:
@@ -3054,13 +3324,11 @@ async def resolve_terminal_id_from_request_and_metadata(
                 if raw_body:
                     body = json.loads(raw_body)
                     if isinstance(body, dict):
-                        request_terminal_id = _normalize(body.get("terminal_id"))
-                        if not request_terminal_id:
-                            nested_metadata = body.get("metadata")
-                            if isinstance(nested_metadata, dict):
-                                request_terminal_id = _normalize(
-                                    nested_metadata.get("terminal_id")
-                                )
+                        if normalize_machine_id is not None:
+                            normalize_machine_id(body)
+                        request_terminal_id = _machine_id(body)
+                        if not request_terminal_id and "machine_id" not in body:
+                            request_terminal_id = _machine_id(body.get("metadata"))
             except Exception:
                 request_terminal_id = ""
 
@@ -3075,6 +3343,18 @@ async def resolve_terminal_id_from_request_and_metadata(
     return metadata_terminal_id
 
 # --- inlined from src/owui_ext/shared/tool_loader.py (owui_ext.shared.tool_loader) ---
+def core_finds_machine_connection() -> bool:
+    """Whether Core's machine tools find the chat's machine themselves, as 0.13.4+ does for a shared chat's owner pick."""
+    try:
+        from open_webui.utils.machines import find_machine_connection  # noqa: F401
+    except ImportError:
+        try:
+            from open_webui.utils.terminals import find_terminal_connection  # noqa: F401
+        except ImportError:
+            return False
+    return True
+
+
 async def build_tools_dict(
     request,
     model,
@@ -3106,6 +3386,7 @@ async def build_tools_dict(
     model conversation: it loads Core's terminal instructions once and
     omits ``play_animation``, which Core withholds from internal requests.
     """
+    import hashlib
     import inspect
     import json
     import logging
@@ -3122,10 +3403,15 @@ async def build_tools_dict(
     except ImportError:
         core_get_attached_knowledge = None
 
-    try:
-        from open_webui.utils.tools import get_terminal_tools
-    except Exception:
-        get_terminal_tools = None
+    from open_webui.utils import tools as core_tools
+
+    get_terminal_tools = getattr(core_tools, "get_terminal_tools", None)
+    if hasattr(core_tools, "get_machine_tools"):
+
+        async def get_machine_tools(*, terminal_id, **kwargs):
+            return await core_tools.get_machine_tools(machine_id=terminal_id, **kwargs)
+
+        get_terminal_tools = get_machine_tools
 
     metadata = metadata or {}
     extra_params = extra_params or {}
@@ -3150,16 +3436,17 @@ async def build_tools_dict(
         terminal_id = ""
 
     if terminal_id:
-        metadata["terminal_id"] = terminal_id
+        # Core 0.13.5 reads the chat's machine as machine_id; earlier Core as terminal_id.
+        metadata.update(machine_id=terminal_id, terminal_id=terminal_id)
         extra_metadata = extra_params.get("__metadata__")
         if isinstance(extra_metadata, dict):
-            extra_metadata["terminal_id"] = terminal_id
+            extra_metadata.update(machine_id=terminal_id, terminal_id=terminal_id)
         else:
             extra_params["__metadata__"] = metadata
             extra_metadata = metadata
 
     is_terminal_connection = True
-    if terminal_id and terminal_context_enabled:
+    if terminal_id and terminal_context_enabled and not core_finds_machine_connection():
         try:
             from open_webui.utils.tether import get_terminal_connections
         except ImportError:
@@ -3203,9 +3490,12 @@ async def build_tools_dict(
     extra_params.pop("__terminal_agents_md__", None)
     if include_terminal_agents_md and terminal_id and terminal_context_enabled:
         try:
-            from open_webui.utils.terminals import get_terminal_agents_md
+            from open_webui.utils.machines import get_machine_agents_md as get_terminal_agents_md
         except ImportError:
-            get_terminal_agents_md = None
+            try:
+                from open_webui.utils.terminals import get_terminal_agents_md
+            except ImportError:
+                get_terminal_agents_md = None
         if get_terminal_agents_md is not None:
             agents_md = await get_terminal_agents_md(request, user, metadata, extra_params)
             if agents_md:
@@ -3397,11 +3687,8 @@ async def build_tools_dict(
                 from open_webui.utils.chat_id import is_saved_chat_id
 
                 chat_id = metadata.get("chat_id")
-                chat = (
-                    await maybe_await(Chats.get_chat_by_id(chat_id))
-                    if is_saved_chat_id(chat_id)
-                    else None
-                )
+                read_chat = getattr(Chats, "get_chat_metadata_by_id", Chats.get_chat_by_id)
+                chat = await maybe_await(read_chat(chat_id)) if is_saved_chat_id(chat_id) else None
                 builtin_kwargs["is_note_chat"] = bool(
                     chat
                     and (chat.meta or {}).get("internal") is True
@@ -3456,6 +3743,8 @@ async def build_tools_dict(
             # Regular tools take priority over builtin tools with the same name.
             builtin_count = 0
             for name, tool_dict in all_builtin_tools.items():
+                if tool_dict.get("tool_id") in NESTED_EXCLUDED_BUILTIN_IDS:
+                    continue
                 if name in disabled_builtin_tools and not (
                     (name == "view_note" and keep_view_note_for_knowledge)
                     or (name == "view_file" and keep_view_file)
@@ -3498,7 +3787,10 @@ async def build_tools_dict(
 
         def is_selected_terminal_tool(tool):
             return isinstance(tool, dict) and bool(terminal_id) and (
-                (tool.get("type") == "terminal" and tool.get("tool_id") == f"terminal:{terminal_id}")
+                (
+                    tool.get("type") == "terminal"
+                    and tool.get("tool_id") in (f"machine:{terminal_id}", f"terminal:{terminal_id}")
+                )
                 or (
                     tool.get("direct")
                     and tool.get("server", {}).get("is_terminal") is True
@@ -3525,6 +3817,14 @@ async def build_tools_dict(
     except BaseException:
         await cleanup_mcp_clients(mcp_clients)
         raise
+
+    # Providers reject tool names over 64 characters; Core 0.13.5 shortens every one it offers.
+    for original in [name for name in tools_dict if len(name) > 64]:
+        tool = tools_dict.pop(original)
+        if tool.get("direct"):
+            tool = {**tool, "original_name": original}
+        name = f"{original[:55]}_{hashlib.sha256(original.encode()).hexdigest()[:8]}"
+        tools_dict[name] = {**tool, "spec": {**tool["spec"], "name": name}}
 
     return tools_dict, mcp_clients
 
@@ -3720,6 +4020,17 @@ def build_agent_prompts(
     return system_prompt, user_prompt
 
 
+def role_reply_text(reply: Any) -> str:
+    if not isinstance(reply, dict):
+        return ""
+    texts = [reply["reasoning"]] if isinstance(reply.get("reasoning"), str) else []
+    for key in ("benefits", "risks"):
+        items = reply.get(key)
+        if isinstance(items, list):
+            texts.extend(item for item in items if isinstance(item, str))
+    return "\n".join(texts)
+
+
 async def generate_single_completion(
     request: Request,
     user: Any,
@@ -3727,6 +4038,7 @@ async def generate_single_completion(
     messages: List[dict],
     extra_params: dict,
     apply_inlet_filters: bool,
+    route_messages: list[dict],
 ) -> str:
     generate_chat_completion = core_chat_completion(extra_params)
 
@@ -3735,6 +4047,8 @@ async def generate_single_completion(
         request,
         model_id,
         extra_params.get("__metadata__", {}).get("filter_ids", []),
+        user,
+        route_messages,
     )
     metadata = own_metadata(
         {
@@ -3759,6 +4073,7 @@ async def generate_single_completion(
     form_data = await finalize_model_request(
         filter_pipeline, request, form_data, extra_params
     )
+    form_data = strip_empty_tool_request(form_data, final_answer=True)
     metadata["model_id"] = form_data["model"]
 
     response = await generate_chat_completion(
@@ -3813,6 +4128,8 @@ async def run_agent_loop(
             request,
             model_id,
             extra_params.get("__metadata__", {}).get("filter_ids", []),
+            user_obj,
+            messages,
         )
 
     agent_requests = AgentRequests(
@@ -3869,16 +4186,16 @@ async def run_agent_loop(
             )
         except Exception as exc:
             log.exception(f"Error in MAGI agent completion: {exc}")
-            return f"Error during MAGI agent execution: {exc}"
+            raise RuntimeError(f"Error during MAGI agent execution: {exc}") from exc
 
         error_msg = format_chat_completion_error(response)
         if error_msg is not None:
-            return error_msg
+            raise RuntimeError(error_msg)
 
         if isinstance(response, dict):
             choices = response.get("choices", [])
             if not choices:
-                return "No response from model"
+                raise RuntimeError("No response from model")
 
             content, tool_calls = take_tool_calls(choices[0], form_data, agent_requests.tool_state)
 
@@ -4010,19 +4327,13 @@ async def run_agent_loop(
             }
         )
 
-    form_data = await agent_requests.next_form(
+    form_data = await agent_requests.final_form(
         filter_pipeline,
-        copy.deepcopy(current_messages)
-        + [
-            {
-                "role": "user",
-                "content": final_answer_instruction(
-                    agent_requests.tool_state,
-                    "Maximum tool iterations reached. Provide your final answer based on gathered information.",
-                ),
-            }
-        ],
-        tools=None,
+        copy.deepcopy(current_messages),
+        final_answer_instruction(
+            agent_requests.tool_state,
+            "Maximum tool iterations reached. Provide your final answer based on gathered information.",
+        ),
     )
 
     try:
@@ -4032,15 +4343,16 @@ async def run_agent_loop(
             user=user_obj,
             bypass_filter=True,
         )
-        error_msg = format_chat_completion_error(response)
-        if error_msg is not None:
-            return error_msg
-        if isinstance(response, dict):
-            choices = response.get("choices", [])
-            if choices:
-                return choices[0].get("message", {}).get("content", "")
     except Exception as exc:
         log.exception(f"Error getting final MAGI agent response: {exc}")
+        raise RuntimeError(f"Error during MAGI agent execution: {exc}") from exc
+    error_msg = format_chat_completion_error(response)
+    if error_msg is not None:
+        raise RuntimeError(error_msg)
+    if isinstance(response, dict):
+        choices = response.get("choices", [])
+        if choices:
+            return choices[0].get("message", {}).get("content", "")
 
     if agent_requests.tool_state.stop_reason:
         return "MAGI agent stopped using tools without providing a final response."
@@ -4077,6 +4389,10 @@ class Tools:
             default=True,
             description="Enable image generation tools (generate_image, edit_image).",
         )
+        ENABLE_VIDEO_TOOLS: bool = Field(
+            default=True,
+            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+        )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
@@ -4093,6 +4409,10 @@ class Tools:
             default=True,
             description="Enable chat history tools (search_chats, view_chat).",
         )
+        ENABLE_USERS_TOOLS: bool = Field(
+            default=True,
+            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
+        )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=True,
             description="Enable memory tools (search_memories, add_memory, replace_memory_content).",
@@ -4108,7 +4428,7 @@ class Tools:
         ENABLE_TERMINAL_TOOLS: bool = Field(
             default=True,
             description=(
-                "Enable Open Terminal tools when terminal_id is available in chat metadata "
+                "Enable Open Terminal tools for the machine selected in the chat "
                 "(e.g., run_command, list_files, read_file, write_file, display_file)."
             ),
         )
@@ -4150,9 +4470,10 @@ class Tools:
         ENABLE_SUBAGENT_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable Core subagent tools (delegate_task, timer). Off by default because delegated "
+                "Enable Core subagent tools (delegate_task, timer, send_message). Off by default because delegated "
                 "sub-agents use the parent conversation's tools rather than this agent's restrictions, "
-                "and timer can schedule future work for the parent chat."
+                "timer can schedule future work for the parent chat, and send_message (Open WebUI 0.13.5+) "
+                "can post to the user's other chats and start replies there."
             ),
         )
         ENABLE_TASK_TOOLS: bool = Field(
@@ -4240,7 +4561,8 @@ class Tools:
         - decision: Majority vote result ("A", "B", "tie", or "no_decision")
         - vote_tally: Vote counts for each option
         - summary: Brief summary of the analysis
-        - agents: MELCHIOR, BALTHASAR, CASPER results with votes and reasoning
+        - agents: MELCHIOR, BALTHASAR, CASPER results with votes and reasoning; a role that failed to run counts as an abstention and has an "error" naming the cause instead
+        - error: With an action and the agents, instead of the above, when every role failed
         """
         __event_emitter__ = order_file_events(__event_emitter__, __metadata__, __request__)
         emitter = EventEmitter(__event_emitter__)
@@ -4316,7 +4638,7 @@ class Tools:
             "__event_emitter__": __event_emitter__,
             "__event_call__": follow_core_session(__event_call__, __metadata__),
             "__request__": __request__,
-            "__metadata__": __metadata__ or {},
+            "__metadata__": reply_citation_metadata(__metadata__),
             "__chat_id__": __chat_id__,
             "__message_id__": __message_id__,
             "__oauth_token__": __oauth_token__,
@@ -4346,8 +4668,28 @@ class Tools:
 
         agent_results: Dict[str, dict] = {}
         raw_outputs: Dict[str, str] = {}
+        failures: Dict[str, str] = {}
+        role_replies: Dict[str, str] = {}
 
         import asyncio
+
+        async def report_failure(role_name: str, error: Any) -> None:
+            failures[role_name] = truncate_text(str(error), 180)
+            agent_results[role_name] = {
+                "vote": "abstain",
+                "error": failures[role_name],
+                "benefits": [],
+                "risks": [],
+                "sources": [],
+            }
+            if self.valves.DEBUG:
+                raw_outputs[role_name] = f"Error: {failures[role_name]}"
+            await emitter.emit(
+                description=truncate_status(
+                    f"[{role_name}] Failed: {failures[role_name]}",
+                    self.valves.STATUS_TRUNCATE_CHARS,
+                )
+            )
 
         # Share tools and loaded context per effective model while each role
         # keeps its own Arena selection and filter pipeline.
@@ -4386,8 +4728,8 @@ class Tools:
 
         async def run_single_agent(
             role_name: str, perspective: str, filter_pipeline: dict, loaded_tools: tuple
-        ) -> Tuple[str, str, dict]:
-            """Run a single MAGI agent and return (role_name, raw_output, parsed_result)."""
+        ) -> Tuple[str, str, dict, str]:
+            """Run a single MAGI agent and return (role_name, raw_output, parsed_result, reply_text)."""
             tools_dict, loaded_extra_params = loaded_tools
             agent_extra_params = {
                 **loaded_extra_params,
@@ -4423,26 +4765,36 @@ class Tools:
                 status_truncate_chars=self.valves.STATUS_TRUNCATE_CHARS,
             )
 
-            parsed = safe_json_loads(content) or {
+            reply = safe_json_loads(content)
+            parsed = reply or {
                 "vote": "abstain",
                 "reasoning": content,
                 "benefits": [],
                 "risks": [],
                 "sources": [],
             }
-            return role_name, content, parsed
+            return role_name, content, parsed, role_reply_text(reply)
 
+        task_text = "\n".join(filter(None, (prop, prereq, opt_a, opt_b)))
+        route_messages = task_route_messages(task_text)
         try:
             # MCP sessions must be opened and closed by this same parent task.
             prepared_agents = []
             for role_name, perspective in roles:
-                filter_pipeline = await resolve_model_filter_pipeline(
-                    self.valves.APPLY_INLET_FILTERS,
-                    __request__,
-                    model_id,
-                    extra_params["__metadata__"].get("filter_ids", []),
-                )
-                loaded_tools = await ensure_tools(filter_pipeline)
+                try:
+                    filter_pipeline = await resolve_model_filter_pipeline(
+                        self.valves.APPLY_INLET_FILTERS,
+                        __request__,
+                        model_id,
+                        extra_params["__metadata__"].get("filter_ids", []),
+                        user,
+                        route_messages,
+                    )
+                    loaded_tools = await ensure_tools(filter_pipeline)
+                except Exception as e:
+                    log.exception(f"Error preparing the MAGI agent {role_name}: {e}")
+                    await report_failure(role_name, e)
+                    continue
                 prepared_agents.append((role_name, perspective, filter_pipeline, loaded_tools))
             await emitter.emit(
                 description=f"MAGI Starting: {prop}",
@@ -4456,13 +4808,34 @@ class Tools:
         finally:
             await cleanup_mcp_clients(*all_mcp_clients)
 
-        for result in results:
-            if isinstance(result, Exception):
-                log.exception(f"Agent execution failed: {result}")
+        for prepared, result in zip(prepared_agents, results):
+            if isinstance(result, BaseException):
+                log.error(f"Agent execution failed ({prepared[0]}): {result}")
+                await report_failure(prepared[0], result)
                 continue
-            role_name, content, parsed = result
+            role_name, content, parsed, reply_text = result
             raw_outputs[role_name] = content
             agent_results[role_name] = parsed
+            role_replies[role_name] = reply_text
+
+        if len(failures) == len(roles):
+            causes = "; ".join(dict.fromkeys(failures.values()))
+            await emitter.emit(
+                description=truncate_status(
+                    f"MAGI Failed: all {len(roles)} roles failed ({causes})",
+                    self.valves.STATUS_TRUNCATE_CHARS,
+                ),
+                status="error",
+                done=True,
+            )
+            return json.dumps(
+                {
+                    "error": "All MAGI roles failed.",
+                    "agents": agent_results,
+                    "action": "Check each role's error, then retry or use another model.",
+                },
+                ensure_ascii=False,
+            )
 
         votes = []
         for role_name, _ in roles:
@@ -4486,6 +4859,9 @@ class Tools:
             "vote_tally": tally,
             "agents": agent_results,
         }
+        summary_route_messages = task_route_messages(
+            task_text, (role_replies.get(role_name, "") for role_name, _ in roles)
+        )
 
         summary = ""
         try:
@@ -4499,14 +4875,17 @@ class Tools:
                 ],
                 extra_params=extra_params,
                 apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
+                route_messages=summary_route_messages,
             )
         except Exception as exc:
             log.exception(f"Error generating summary: {exc}")
             summary = ""
 
         decision_text = opt_a if decision == "A" else opt_b if decision == "B" else decision
+        failed_roles = [role_name for role_name, _ in roles if role_name in failures]
         await emitter.emit(
-            description=f"MAGI Complete: {decision_text}",
+            description=f"MAGI Complete: {decision_text}"
+            + (f" ({', '.join(failed_roles)} failed)" if failed_roles else ""),
             status="complete",
             done=True,
         )

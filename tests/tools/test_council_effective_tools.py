@@ -7,9 +7,9 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from core_features import ID_KEY, patch_core_machines
 
 import multi_model_council as council
-from open_webui.utils import terminals as core_terminals
 
 
 @pytest.mark.parametrize("route", ["arena", "direct"])
@@ -70,12 +70,10 @@ async def test_council_resolves_route_before_loading_terminal_context(monkeypatc
     chat = ModuleType("open_webui.utils.chat")
     chat.generate_chat_completion = complete
     monkeypatch.setitem(sys.modules, chat.__name__, chat)
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", core_terminals)
-    monkeypatch.setattr(core_terminals, "get_terminal_agents_md", agents)
-    monkeypatch.setattr(core_tools, "get_terminal_tools", terminal_tools)
+    patch_core_machines(monkeypatch, tools=terminal_tools, agents_md=agents)
     monkeypatch.setattr(core_tools, "get_tools", AsyncMock(return_value={"noop": regular_tool}))
     monkeypatch.setattr(council, "resolve_model_filter_pipeline", resolve_once)
-    monkeypatch.setattr(council, "get_available_models", AsyncMock(return_value=list(models.values())))
+    monkeypatch.setattr(council, "_visible_shared_models", AsyncMock(return_value=(list(models.values()), set(models))))
     tool = council.Tools()
     tool.valves.APPLY_INLET_FILTERS = False
     tool.valves.MAX_ITERATIONS = 1
@@ -83,7 +81,7 @@ async def test_council_resolves_route_before_loading_terminal_context(monkeypatc
         proposition="Choose", option_a="A", option_b="B", models="selected,other",
         __request__=request, __model__=nominal,
         __user__={"id": "u1", "role": "user"},
-        __metadata__={"tool_ids": ["regular"], "terminal_id": "term"},
+        __metadata__={"tool_ids": ["regular"], ID_KEY: "term"},
     )
     assert json.loads(result)["decision"] == "A"
     assert resolved == ["selected", "other"]

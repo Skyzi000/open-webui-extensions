@@ -19,6 +19,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
     "user_input": {"ask_user"},
     "web": {"search_web", "fetch_url"},
     "image": {"generate_image", "edit_image"},
+    "video": {"generate_video"},
     "files": {
         "list_chat_files",
         "query_chat_files",
@@ -40,6 +41,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
         "display_file",
     },
     "chat": {"search_chats", "view_chat"},
+    "users": {"search_users"},
     "memory": {
         "search_memories",
         "list_memory_paths",
@@ -66,7 +68,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
     "skills": {"view_skill", "read_skill_file", "grep_skill_files"},
     "skills_write": {"update_skill_files", "create_skill"},
     "tool_creation": {"create_tool"},
-    "subagents": {"delegate_task", "timer"},
+    "subagents": {"delegate_task", "timer", "send_message"},
     "tasks": {"create_tasks", "update_task"},
     "automations": {
         "create_automation",
@@ -85,13 +87,18 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
 }
 
 
+NESTED_EXCLUDED_BUILTIN_IDS: frozenset[str] = frozenset({"builtin:render_visualization"})
+
+
 VALVE_TO_CATEGORY: dict[str, str] = {
     "ENABLE_TIME_TOOLS": "time",
     "ENABLE_WEB_TOOLS": "web",
     "ENABLE_IMAGE_TOOLS": "image",
+    "ENABLE_VIDEO_TOOLS": "video",
     "ENABLE_FILE_TOOLS": "files",
     "ENABLE_KNOWLEDGE_TOOLS": "knowledge",
     "ENABLE_CHAT_TOOLS": "chat",
+    "ENABLE_USERS_TOOLS": "users",
     "ENABLE_MEMORY_TOOLS": "memory",
     "ENABLE_NOTES_TOOLS": "notes",
     "ENABLE_CHANNELS_TOOLS": "channels",

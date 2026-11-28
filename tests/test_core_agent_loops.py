@@ -3,8 +3,11 @@
 import asyncio
 import collections
 import copy
+import hashlib
 import importlib
+import itertools
 import importlib.util
+import inspect
 import json
 import re
 from pathlib import Path
@@ -12,6 +15,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from core_features import (
+    CONNECTIONS_SETTING, ID_KEY, ID_PREFIX, helper, machines, make_user, needs_arena_models, needs_direct_connections,
+    needs_last_tool_result, needs_machines, needs_no_direct_connections, needs_reasoning_field, needs_router_models,
+    needs_send_message, needs_tether_models, needs_users_tools, needs_video_tools, needs_visualizations,
+    patch_core_machines,
+)
 from open_webui.tools import builtin
 
 import llm_review
@@ -34,21 +43,16 @@ HAS_CALL_TOOL = importlib.util.find_spec("open_webui.utils.tool_search") is not 
     importlib.import_module("open_webui.utils.tool_search"), "resolve_tool_call"
 )
 needs_call_tool = pytest.mark.skipif(not HAS_CALL_TOOL, reason="Core before 0.12.2 has no call_tool")
+needs_tool_call_metadata = pytest.mark.skipif(
+    importlib.util.find_spec("open_webui.utils.tool_calling") is None,
+    reason="Core before 0.13.1 has no tool-call labels or argument preparation",
+)
 HIDDEN_SKILL_CONTEXT = hasattr(importlib.import_module("open_webui.utils.middleware"), "preload_skills")
 SKILL_READ_TOOLS = {name for name in ("view_skill", "read_skill_file", "grep_skill_files") if hasattr(builtin, name)}
 SKILL_MANIFEST = (
     "<available_skills>\n<skill>\n<id>skill</id>\n<name>Writer</name>\n"
     "<description></description>\n</skill>\n</available_skills>"
 )
-
-
-def make_user(role="user"):
-    from open_webui.models.users import UserModel
-
-    return UserModel(
-        id="loop-user", email="loop@example.com", name="Loop User", role=role,
-        last_active_at=0, updated_at=0, created_at=0,
-    )
 
 
 def make_request(model=None):
@@ -81,6 +85,12 @@ def tool_call(name, arguments=None):
         "id": name, "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments or {})},
     }]}}]}
+
+
+def raw_tool_call(name, arguments):
+    response = tool_call(name)
+    response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = arguments
+    return response
 
 
 def system_text(form_data):
@@ -136,6 +146,7 @@ def tool_search(monkeypatch):
     settings = {
         "chat.tool_search.enable": True, "chat.tool_search.defer_threshold": 400,
         "chat.tool_search.always_loaded": [], "chat.tool_search.defer_builtin_tools": False,
+        "chat.tool_search.list_tools": False,
     }
     monkeypatch.setattr(Config, "get", AsyncMock(side_effect=lambda key, default=None: settings.get(key, default)))
     monkeypatch.setattr(Config, "get_many", AsyncMock(side_effect=lambda *keys: {key: settings.get(key) for key in keys}))
@@ -255,7 +266,7 @@ async def test_llm_review_submission_tools_stay_loaded_and_final_request_has_no_
 
 @needs_tool_search
 @pytest.mark.parametrize("module_name", ["magi_decision_support", "multi_model_council"])
-async def test_final_request_without_tools_has_no_tool_search_manifest(monkeypatch, tool_search, module_name):
+async def test_final_request_follows_core_and_keeps_the_manifest_only_with_its_tools(monkeypatch, tool_search, module_name):
     _, sent, _ = await run_loop(
         monkeypatch, module_name,
         [tool_call("ping"), {"choices": [{"message": {"content": "done"}}]}],
@@ -265,9 +276,15 @@ async def test_final_request_without_tools_has_no_tool_search_manifest(monkeypat
 
     loop_request, final_request = sent
     assert "<available_tools>" in system_text(loop_request)
-    assert not final_request.get("tools")
-    assert "<available_tools>" not in system_text(final_request)
     assert system_text(final_request).count("Server prompt.") == 1
+    assert final_request["messages"][-1] == {"role": "user", "content": AT_ITERATION_LIMIT}
+    if FINAL_ANSWER_KEEPS_TOOLS:
+        assert final_request["tools"] == loop_request["tools"]
+        assert final_request["tool_choice"] == "none"
+        assert "<available_tools>" in system_text(final_request)
+    else:
+        assert "tools" not in final_request and "tool_choice" not in final_request
+        assert "<available_tools>" not in system_text(final_request)
 
 
 @needs_tool_search
@@ -283,6 +300,8 @@ async def test_sub_agent_final_retry_without_tools_has_no_tool_search_manifest(m
     assert result == "done"
     assert tool_names(final_request) == tool_names(loop_request)
     assert system_text(final_request) == system_text(loop_request)
+    assert final_request["messages"][-1] == {"role": "user", "content": SUB_AGENT_AT_ITERATION_LIMIT}
+    assert final_request.get("tool_choice") == ("none" if FINAL_ANSWER_KEEPS_TOOLS else None)
     assert not retry.get("tools")
     assert "<available_tools>" not in system_text(retry)
     assert system_text(retry).count("Server prompt.") == 1
@@ -500,7 +519,7 @@ async def test_agents_sharing_loaded_tools_keep_their_own_skill_versions(monkeyp
 
 
 @pytest.mark.parametrize("tag, skill_id", [
-    ('<skill name="Writer notes">\nWrite well.\n</skill>', "terminal:Writer%20notes"),
+    ('<skill name="Writer notes">\nWrite well.\n</skill>', f"{ID_PREFIX}Writer%20notes"),
     ('<skill id="writer" version_id="version-1" name="Writer">\nWrite well.\n</skill>', "writer"),
 ])
 def test_inline_skill_tags_are_inherited_for_both_core_shapes(tag, skill_id):
@@ -516,6 +535,8 @@ async def call_entry(entry, valves=None, **kwargs):
     if module is sub_agent:
         tool.valves.ENABLE_CONTEXT_COMPACTION = False
         tool.valves.LARGE_TOOL_RESULT_MODE = "raw"
+    if entry == "llm_review":
+        tool.valves.DEFAULT_MODELS = "parent"
     for name, value in (valves or {}).items():
         setattr(tool.valves, name, value)
     if entry == "sub_agent":
@@ -524,13 +545,15 @@ async def call_entry(entry, valves=None, **kwargs):
         tasks = kwargs.pop("tasks", [{"description": "Task", "prompt": "Task"}])
         return await tool.run_parallel_sub_agents(tasks=tasks, **kwargs)
     if entry == "llm_review":
-        tool.valves.DEFAULT_MODELS = "parent"
-        kwargs["__user__"]["valves"] = {**kwargs["__user__"]["valves"], "ROUNDS": 1, "RICH_PROGRESS": False}
+        kwargs["__user__"]["valves"] = {**{"ROUNDS": 1, "RICH_PROGRESS": False}, **kwargs["__user__"]["valves"]}
         return await tool.llm_review(topic="Write the draft", **kwargs)
     decision = {"proposition": "Choose", "option_a": "A", "option_b": "B"}
+    for key in decision:
+        if key in kwargs:
+            decision[key] = kwargs.pop(key)
     if entry == "magi_decision_support":
         return await tool.magi_decide(**decision, **kwargs)
-    return await tool.council_decide(**decision, models="parent,child", **kwargs)
+    return await tool.council_decide(**decision, models=kwargs.pop("models", "parent,child"), **kwargs)
 
 
 ENTRIES = ["sub_agent", "parallel_sub_agents", *AGENT_MODULES[1:]]
@@ -538,6 +561,7 @@ LOOKUP_CALL = {"tool_name": "lookup", "params": json.dumps({"query": "key"})}
 TOOL_SEARCH_SETTINGS = {
     "chat.tool_search.enable": True, "chat.tool_search.defer_threshold": 400,
     "chat.tool_search.always_loaded": [], "chat.tool_search.defer_builtin_tools": False,
+    "chat.tool_search.list_tools": False,
 }
 
 
@@ -545,7 +569,7 @@ async def run_entry(
     monkeypatch, entry, respond, *, regular_tools=dict, settings=None, skill_context="", child_params=None,
     inlet=None, request_filter=None, observe=None, parent_metadata=None, valves=None, bound_tools=None,
     extra_models=None, event_call=None, direct=False, user_valves=None, event_emitter=None, request_state=None,
-    entry_kwargs=None,
+    entry_kwargs=None, request_body=b"{}", role="admin", core_model_list=False, results=None,
 ):
     from starlette.requests import Request
     from open_webui.models.config import Config
@@ -572,7 +596,7 @@ async def run_entry(
             **(request_state or {}),
         },
     })
-    request._body = b"{}"
+    request._body = request_body
     sent, loaded, filtered = [], [], []
 
     async def get_tools(*, extra_params, **_):
@@ -583,6 +607,7 @@ async def run_entry(
         sent.append({
             "state_metadata": getattr(getattr(request, "state", None), "metadata", None),
             "temperature": form_data.get("temperature"), "tool_choice": form_data.get("tool_choice"),
+            "function_call": form_data.get("function_call"),
             "parallel_tool_calls": form_data.get("parallel_tool_calls"),
             "keys": set(form_data),
             "model": form_data["model"], "model_id": form_data["metadata"].get("model_id"),
@@ -608,15 +633,16 @@ async def run_entry(
     monkeypatch.setattr(core_filter, "get_sorted_filter_ids", AsyncMock(return_value=[]))
     monkeypatch.setattr(core_filter, "process_filter_functions", process_filter_functions)
     monkeypatch.setattr(chat, "generate_openai_chat_completion", provider)
-    for module in (llm_review, multi_model_council):
-        monkeypatch.setattr(module, "get_available_models", AsyncMock(return_value=list(models.values())))
+    if not core_model_list:
+        for module in (llm_review, multi_model_council):
+            monkeypatch.setattr(module, "_visible_shared_models", AsyncMock(return_value=(list(models.values()), set(models))))
 
     if child_params is not None:
         await Models.insert_new_model(ModelForm(id="child", name="Child", meta={}, params=child_params), "loop-user")
     try:
-        await call_entry(entry, valves, **{
+        result = await call_entry(entry, valves, **{
             "__request__": request, "__model__": parent,
-            "__user__": {**make_user("admin").model_dump(), "valves": user_valves or {}},
+            "__user__": {**make_user(role).model_dump(), "valves": user_valves or {}},
             "__event_call__": event_call or AsyncMock(),
             **({"__event_emitter__": event_emitter} if event_emitter else {}),
             "__metadata__": parent_metadata if parent_metadata is not None else {
@@ -630,6 +656,8 @@ async def run_entry(
         })
     finally:
         await Models.delete_model_by_id("child")
+    if results is not None:
+        results.append(result)
     return sent, loaded, filtered
 
 
@@ -639,6 +667,35 @@ def answer(body, draft_call=None):
     if "submit_draft" in body["tools"]:
         return tool_call(*(draft_call or ("submit_draft", {"draft": "A complete draft"})))
     return {"choices": [{"message": {"content": json.dumps({"vote": "A", "reasoning": "done"})}}]}
+
+
+AT_ITERATION_LIMIT = "Maximum tool iterations reached. Provide your final answer based on gathered information."
+
+
+SUB_AGENT_AT_ITERATION_LIMIT = (
+    "Maximum tool iterations reached. Please provide your final answer based on the information gathered so far."
+)
+
+
+def final_answer_keeps_tools():
+    try:
+        from open_webui.utils.tool_calling import final_answer_payload
+    except ImportError:
+        return False
+    tools = [{"type": "function", "function": {"name": "tool"}}]
+    return final_answer_payload({"tools": tools, "messages": []}).get("tools") == tools
+
+
+FINAL_ANSWER_KEEPS_TOOLS = final_answer_keeps_tools()
+
+
+def final_requests(sent):
+    """The requests loops send for their final answer after a tool result."""
+    after_a_tool = [body for body in sent if any(message["role"] == "tool" for message in body["messages"])]
+    return [
+        body for body in after_a_tool
+        if body.get("tool_choice") == "none" or body["tools"] in (set(), {"submit_draft"})
+    ]
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -846,14 +903,17 @@ def child_of(provider):
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
-@pytest.mark.parametrize("provider", ["", "llama.cpp"])
+@pytest.mark.parametrize("provider, field", [
+    ("", "reasoning_content"), ("llama.cpp", "reasoning_content"),
+    pytest.param("vllm", "reasoning", marks=needs_reasoning_field),
+])
 @pytest.mark.parametrize("thought", ["thought", None])
-async def test_a_tool_call_turn_goes_back_with_the_reasoning_core_sends_back(monkeypatch, entry, provider, thought):
+async def test_a_tool_call_turn_goes_back_with_the_reasoning_core_sends_back(monkeypatch, entry, provider, field, thought):
     def respond(body):
         response = lookup_first(body)
         message = response["choices"][0]["message"]
         if thought and any(call["function"]["name"] == "lookup" for call in message.get("tool_calls") or []):
-            message.update(reasoning_content=thought, reasoning_details=copy.deepcopy(REASONING_DETAILS))
+            message.update({field: thought, "reasoning_details": copy.deepcopy(REASONING_DETAILS)})
         return response
 
     sent, _, _ = await run_entry(
@@ -865,11 +925,15 @@ async def test_a_tool_call_turn_goes_back_with_the_reasoning_core_sends_back(mon
         if any(call["function"]["name"] == "lookup" for call in message.get("tool_calls") or [])
     ]
     assert turns
-    sends_text = provider == "llama.cpp" and (thought or core_fills_missing_reasoning_content())
+    sends_text = (provider == "llama.cpp" and (thought or core_fills_missing_reasoning_content())) or (
+        provider == "vllm" and thought
+    )
     for turn in turns:
-        assert turn.get("reasoning_content") == ((thought or "") if sends_text else None)
+        assert turn.get(field) == ((thought or "") if sends_text else None)
+        assert [key for key in ("reasoning_content", "reasoning", "thinking") if turn.get(key) is not None] == (
+            [field] if sends_text else []
+        )
         assert turn.get("reasoning_details") == (REASONING_DETAILS if thought and core_replays_reasoning_details() else None)
-        assert "thinking" not in turn
 
 
 @pytest.mark.skipif(not core_sends_ollama_thinking_back(), reason="Core before 0.11.1 has no thinking field replay")
@@ -953,7 +1017,10 @@ async def test_request_filters_see_the_iteration_note(monkeypatch, entry):
 @needs_tool_search
 @pytest.mark.parametrize("entry", ["llm_review", "magi_decision_support", "multi_model_council"])
 async def test_final_requests_drop_the_manifest_a_request_filter_moves_to_developer(monkeypatch, entry):
+    shown = []
+
     def request_filter(form_data):
+        shown.append([message["content"] for message in form_data["messages"]])
         form_data["messages"] = [
             {**message, "role": "developer"} if message["role"] == "system" else message
             for message in form_data["messages"]
@@ -972,19 +1039,159 @@ async def test_final_requests_drop_the_manifest_a_request_filter_moves_to_develo
         return json.dumps([message["content"] for message in body["messages"] if message["role"] == "developer"])
 
     searched = [body for body in sent if "search_tools" in body["tools"]]
-    final = [
-        body for body in sent
-        if body["tools"] in (set(), {"submit_draft"}) and any(message["role"] == "tool" for message in body["messages"])
-    ]
+    final = final_requests(sent)
     assert searched and final
     assert all("<available_tools>" in developer_text(body) for body in searched)
-    assert all("<available_tools>" not in developer_text(body) for body in final)
+    assert all("tools" not in body["keys"] or body["tools"] for body in final)
+    if entry == "llm_review" or not FINAL_ANSWER_KEEPS_TOOLS:
+        assert all("<available_tools>" not in developer_text(body) for body in final)
+    else:
+        assert all(body["tool_choice"] == "none" and "<available_tools>" in developer_text(body) for body in final)
+    if entry != "llm_review":
+        assert all(body["messages"][-1] == {"role": "user", "content": AT_ITERATION_LIMIT} for body in final)
+        seen_by_filters = [content for messages in shown for content in messages]
+        assert (AT_ITERATION_LIMIT in seen_by_filters) is not FINAL_ANSWER_KEEPS_TOOLS
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.skipif(not FINAL_ANSWER_KEEPS_TOOLS, reason="Core does not retain final answer tools")
+async def test_normal_requests_keep_legacy_functions_supplied_by_request_filters(monkeypatch, entry):
+    def request_filter(form):
+        form.pop("tools", None)
+        form.update(functions=[{"name": "legacy_lookup"}], function_call={"name": "legacy_lookup"})
+        return form
+
+    sent, _, _ = await run_entry(monkeypatch, entry, answer, request_filter=request_filter)
+    assert {"functions", "function_call"} <= sent[0]["keys"]
+    assert "tools" not in sent[0]["keys"]
+
+
+@pytest.mark.parametrize("entry", [entry for entry in ENTRIES if entry != "llm_review"])
+@pytest.mark.skipif(not FINAL_ANSWER_KEEPS_TOOLS, reason="Core does not retain final answer tools")
+async def test_final_request_never_forces_a_function_call_a_request_filter_set(monkeypatch, entry):
+    forced = {"name": "legacy_lookup"}
+
+    def request_filter(form):
+        form.update(functions=[forced], function_call=forced)
+        return form
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, lookup_first, regular_tools=loop_tools, request_filter=request_filter,
+        valves={"MAX_ITERATIONS": 1},
+    )
+
+    assert any(body["function_call"] == forced for body in sent)
+    final = final_requests(sent)
+    assert final and all(body["function_call"] == "none" for body in final)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.skipif(not FINAL_ANSWER_KEEPS_TOOLS, reason="Core does not retain final answer tools")
+@pytest.mark.parametrize("empty", [True, False], ids=["empty-list", "missing-tools"])
+async def test_final_request_disables_tools_when_request_filter_removes_them(monkeypatch, entry, empty):
+    def request_filter(form):
+        if called(form, "lookup"):
+            if empty:
+                form["tools"] = []
+            else:
+                form.pop("tools", None)
+            form.update(tool_choice="none", parallel_tool_calls=False, functions=[], function_call="none")
+            if entry != "llm_review":
+                form["messages"].append({"role": "user", "content": "Request filter note"})
+        return form
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, lookup_first, regular_tools=loop_tools,
+        request_filter=request_filter, valves={"MAX_ITERATIONS": 1, **(
+            {"REVIEW_MAX_ITERATIONS": 1} if entry == "llm_review" else {}
+        )},
+    )
+    final = [body for body in sent if called(body, "lookup")]
+    assert final
+    expected = set() if entry == "llm_review" else {"tool_choice"}
+    assert all(set(sub_agent.TOOL_REQUEST_KEYS) & body["keys"] == expected for body in final)
+    if expected:
+        assert all(body["tool_choice"] == "none" for body in final)
+    assert all(body["messages"][-1]["role"] == "user" for body in final)
+    assert all("Maximum tool iterations reached" in body["messages"][-1]["content"] for body in final)
+
+
+@pytest.mark.skipif(not FINAL_ANSWER_KEEPS_TOOLS, reason="Core does not retain final answer tools")
+@pytest.mark.parametrize("entry", ["magi_decision_support", "multi_model_council"])
+@pytest.mark.parametrize("empty", [True, False], ids=["empty-list", "missing-tools"])
+async def test_final_request_without_original_tools_strips_empty_tools_after_filters(monkeypatch, entry, empty):
+    def drop_tools(form):
+        if empty:
+            form["tools"] = []
+        else:
+            form.pop("tools", None)
+        form.update(tool_choice="none", parallel_tool_calls=False, functions=[], function_call="none")
+
+    def request_filter(form):
+        if form["metadata"].get("task") == "magi_arbitrator":
+            drop_tools(form)
+            return form
+        assert not form.get("tools")
+        if called(form, "lookup"):
+            drop_tools(form)
+            form["messages"].append({"role": "user", "content": "Request filter note"})
+        else:
+            form["tools"] = [{"type": "function", "function": loop_tools()["lookup"]["spec"]}]
+        return form
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, lookup_first, parent_metadata=ENTRY_METADATA,
+        request_filter=request_filter, valves={"MAX_ITERATIONS": 1, "ENABLE_USERS_TOOLS": False},
+    )
+    final = [body for body in sent if called(body, "lookup")]
+    assert final and all(set(sub_agent.TOOL_REQUEST_KEYS) & body["keys"] == {"tool_choice"} for body in final)
+    assert all(body["tool_choice"] == "none" for body in final)
+    if entry == "magi_decision_support":
+        [summary] = [body for body in sent if body["metadata"].get("task") == "magi_arbitrator"]
+        assert not set(sub_agent.TOOL_REQUEST_KEYS) & summary["keys"]
+    assert all(body["messages"][-1] == {"role": "user", "content": AT_ITERATION_LIMIT} for body in final)
+
+
+@pytest.mark.skipif(not FINAL_ANSWER_KEEPS_TOOLS, reason="Core does not retain final answer tools")
+@pytest.mark.parametrize("entry", ["sub_agent", "parallel_sub_agents"])
+async def test_sub_agent_final_retry_appends_instruction_after_filters(monkeypatch, entry):
+    def request_filter(form):
+        if called(form, "lookup"):
+            form["messages"].append({"role": "user", "content": "Request filter note"})
+            if not form.get("tools"):
+                form.pop("tools", None)
+                form.update(tool_choice="none", parallel_tool_calls=False, functions=[], function_call="none")
+        return form
+
+    def respond(body):
+        if "lookup" in body["tools"]:
+            return tool_call("lookup", {"query": "key"})
+        return answer(body)
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, respond, regular_tools=loop_tools,
+        request_filter=request_filter, valves={"MAX_ITERATIONS": 1},
+    )
+    final, retry = [body for body in sent if called(body, "lookup")]
+    assert final["tools"]
+    assert set(sub_agent.TOOL_REQUEST_KEYS) & retry["keys"] == {"tool_choice"}
+    assert retry["tool_choice"] == "none"
+    for body in (final, retry):
+        assert body["messages"][-1] == {"role": "user", "content": SUB_AGENT_AT_ITERATION_LIMIT}
 
 
 CORE_FILTER_PARAMS = {
     "__event_emitter__", "__event_call__", "__user__", "__metadata__", "__oauth_token__",
     "__request__", "__model__", "__chat_id__", "__message_id__",
 }
+
+
+def assert_parent_metadata_unchanged(parent, before):
+    from open_webui.utils import middleware
+
+    if hasattr(middleware, "get_citation_ids"):
+        before.setdefault("citation_source_ids", {})
+    assert parent == before
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -1016,7 +1223,7 @@ async def test_body_metadata_is_the_loops_metadata_like_core(monkeypatch, entry)
     loop_metadata = [body for filter_type, body, *_ in calls if filter_type == "inlet"]
     assert len({id(body) for body in loop_metadata}) == len(loop_metadata)
     assert all(any(body["state_metadata"] is metadata for metadata in loop_metadata) for body in sent)
-    assert parent_metadata == parent_before
+    assert_parent_metadata_unchanged(parent_metadata, parent_before)
 
 
 @pytest.mark.parametrize("entry", ["sub_agent", "parallel_sub_agents"])
@@ -1044,6 +1251,9 @@ async def test_sub_agent_retry_without_tools_keeps_the_child_metadata(monkeypatc
     assert [(body["metadata"]["task"], body["metadata"]["sub_agent_iteration"]) for body in sent] == [
         ("sub_agent", 1), ("sub_agent", 2), ("sub_agent", 2),
     ]
+    assert sent[1]["tools"] == sent[0]["tools"] and {"lookup", "ping"} <= sent[1]["tools"]
+    assert sent[1]["tool_choice"] == ("none" if FINAL_ANSWER_KEEPS_TOOLS else None)
+    assert sent[1]["messages"][-1] == {"role": "user", "content": SUB_AGENT_AT_ITERATION_LIMIT}
     assert parent_metadata["task"] == "parent_task" and parent_metadata["sub_agent_iteration"] == 77
 
 
@@ -1086,7 +1296,7 @@ async def test_loaded_tools_run_with_their_request_and_the_calling_loops_metadat
         assert metadata["from_inlet"] and metadata["model_id"] == "child"
         assert user == {"valves": "lookup-valves"}
     assert len({id(metadata) for _, metadata, _ in seen}) == len(seen)
-    assert parent_metadata == parent_before
+    assert_parent_metadata_unchanged(parent_metadata, parent_before)
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -1212,6 +1422,8 @@ async def test_sub_agent_summary_request_names_the_summary_model(monkeypatch, en
     (None, "summarizer", False),
     pytest.param("destination", "destination", True, marks=needs_request_filters),
     pytest.param("destination", "child", False, marks=needs_request_filters),
+    pytest.param(None, "router", True, marks=needs_router_models, id="router-to-child"),
+    pytest.param(None, "router", False, marks=needs_router_models, id="router-to-other"),
 ])
 async def test_sub_agent_summary_gets_the_reasoning_only_when_the_model_that_wrote_it_summarizes(
     monkeypatch, entry, routed_to, summary_model, summarizer_wrote_it,
@@ -1229,14 +1441,21 @@ async def test_sub_agent_summary_gets_the_reasoning_only_when_the_model_that_wro
         form_data["model"] = routed_to
         return form_data
 
+    models = {
+        "child": child_of("llama.cpp"),
+        **{name: {**child_of(""), "id": name} for name in ("summarizer", "destination")},
+    }
+    settings = {}
+    if summary_model == "router":
+        target = "child" if summarizer_wrote_it else "summarizer"
+        models["router"], config = router_model("router", target)
+        settings["router.models"] = [config]
+
     sent, _, _ = await run_entry(
         monkeypatch, entry, respond, regular_tools=big_lookup_tools,
         request_filter=request_filter if routed_to else None,
         valves={**COMPACTION_VALVES, "COMPACTION_SUMMARY_MODEL": summary_model},
-        extra_models={
-            "child": child_of("llama.cpp"),
-            **{name: {**child_of(""), "id": name} for name in ("summarizer", "destination")},
-        },
+        extra_models=models, settings=settings,
     )
 
     def reasoning(summary):
@@ -1256,19 +1475,18 @@ async def test_sub_agent_summary_gets_the_reasoning_only_when_the_model_that_wro
 
 @pytest.mark.parametrize("entry", SUB_AGENT_ENTRIES)
 async def test_sub_agent_compaction_keeps_an_agents_md_its_request_filter_edited(monkeypatch, entry):
-    from open_webui.utils import terminals
-    from open_webui.utils import tools as core_tools
-
-    if not hasattr(terminals, "add_terminal_agents_md"):
+    if not hasattr(machines, helper("agents_md")):
         pytest.skip("Core before 0.12.0 has no terminal AGENTS.md")
     agents_md = "# AGENTS.md\n\nFollow the project conventions."
-    if hasattr(terminals, "get_terminal_json"):
-        monkeypatch.setattr(terminals, "get_terminal_json", AsyncMock(return_value={
-            "home": "/home/test", "content": "Follow the project conventions.",
-        }))
+    if hasattr(machines, helper("json")):
+        patch_core_machines(
+            monkeypatch, tools=AsyncMock(return_value=({}, "")),
+            json=AsyncMock(return_value={"home": "/home/test", "content": "Follow the project conventions."}),
+        )
     else:
-        monkeypatch.setattr(terminals, "get_terminal_agents_md", AsyncMock(return_value=agents_md))
-    monkeypatch.setattr(core_tools, "get_terminal_tools", AsyncMock(return_value=({}, "")))
+        patch_core_machines(
+            monkeypatch, tools=AsyncMock(return_value=({}, "")), agents_md=AsyncMock(return_value=agents_md),
+        )
 
     def request_filter(form_data):
         for message in form_data["messages"]:
@@ -1279,9 +1497,9 @@ async def test_sub_agent_compaction_keeps_an_agents_md_its_request_filter_edited
     sent, _, _ = await run_entry(
         monkeypatch, entry, lookup_rounds_then_answer(4), regular_tools=big_lookup_tools, skill_context="",
         request_filter=request_filter, valves=COMPACTION_VALVES,
-        settings={"terminal_server.connections": [{"id": "terminal"}]},
+        settings={CONNECTIONS_SETTING: [{"id": "terminal"}]},
         parent_metadata={
-            "model_id": "parent", "tool_ids": ["regular"], "terminal_id": "terminal",
+            "model_id": "parent", "tool_ids": ["regular"], ID_KEY: "terminal",
             "chat_id": "local:entry", "tool_servers": [],
         },
     )
@@ -1321,14 +1539,17 @@ async def test_final_requests_drop_the_tool_search_manifest_from_system_parts(mo
     )
 
     searched = [body for body in sent if "search_tools" in body["tools"]]
-    final = [body for body in sent if body["tools"] in (set(), {"submit_draft"})]
+    final = final_requests(sent)
     assert searched and final
     assert all("<available_tools>" in body["system"] for body in searched)
     assert any(
         isinstance(message["content"], list)
         for body in final for message in body["messages"] if message["role"] == "system"
     )
-    assert all("<available_tools>" not in body["system"] for body in final)
+    if entry == "llm_review" or not FINAL_ANSWER_KEEPS_TOOLS:
+        assert all("<available_tools>" not in body["system"] for body in final)
+    else:
+        assert all(body["tool_choice"] == "none" and "<available_tools>" in body["system"] for body in final)
 
 
 @pytest.mark.parametrize("entry", ["llm_review", "magi_decision_support", "multi_model_council"])
@@ -1344,10 +1565,7 @@ async def test_final_requests_keep_the_inlets_parallel_tool_calls_only_with_tool
         monkeypatch, entry, respond, regular_tools=loop_tools, inlet=inlet, valves={"MAX_ITERATIONS": 1},
     )
 
-    final = [
-        body for body in sent
-        if "ping" not in body["tools"] and any(message["role"] == "tool" for message in body["messages"])
-    ]
+    final = final_requests(sent)
     assert final
     for body in final:
         assert body["parallel_tool_calls"] is (False if body["tools"] else None)
@@ -1390,15 +1608,15 @@ async def test_final_request_drops_a_tool_choice_for_a_tool_it_no_longer_sends(m
         valves={"MAX_ITERATIONS": 1},
     )
 
-    final = [
-        body for body in sent
-        if "ping" not in body["tools"] and any(message["role"] == "tool" for message in body["messages"])
-    ]
+    final = final_requests(sent)
     assert any(body["tool_choice"] for body in sent if "ping" in body["tools"])
     assert final
     for body in final:
-        choice = body["tool_choice"]
-        assert choice is None or choice["function"]["name"] in body["tools"]
+        if FINAL_ANSWER_KEEPS_TOOLS and entry != "llm_review":
+            assert body["tool_choice"] == "none" and "ping" in body["tools"]
+        else:
+            choice = body["tool_choice"]
+            assert choice is None or choice["function"]["name"] in body["tools"]
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -1434,7 +1652,7 @@ async def test_loaded_tools_get_the_files_the_loops_inlet_left(monkeypatch, entr
     for files, metadata in seen:
         assert files is metadata["files"]
         assert files == [{"id": "file", "type": "file", "context": "full"}]
-    assert parent_metadata == parent_before
+    assert_parent_metadata_unchanged(parent_metadata, parent_before)
 
 
 SEARCH_TOOLS_FUNCTION = {"type": "function", "function": {"name": "search_tools", "parameters": {"type": "object"}}}
@@ -1587,6 +1805,63 @@ async def test_parallel_passes_only_mcp_tools_arguments_their_schema_does_not_li
     assert page_tools.received == [expected]
 
 
+needs_core_connect = pytest.mark.skipif(
+    not hasattr(importlib.import_module("open_webui.utils.tools"), "connect_mcp_server"),
+    reason="Core before 0.12.0 has no connect_mcp_server",
+)
+
+
+def shortened(name):
+    """Core's name for a tool whose own name providers would reject: its first 55 characters and 8 of its hash."""
+    return name if len(name) <= 64 else f"{name[:55]}_{hashlib.sha256(name.encode()).hexdigest()[:8]}"
+
+
+@needs_core_connect
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_children_offer_sanitized_short_tool_names_and_still_reach_each_tool(monkeypatch, entry):
+    from open_webui.utils import tools as core_tools
+
+    server_id = "acme.corp/docs v2"
+    tool_name = "fetch page: full text, by id or path, including every note (v2)"
+    workspace = "lookup_customer_records_including_full_contact_history_and_every_note_ever_written_v2"
+    calls = []
+
+    async def call_tool(name, function_args):
+        calls.append((name, function_args))
+        return [{"type": "text", "text": "page"}]
+
+    async def run_command(command=""):
+        calls.append(("workspace", command))
+        return "ran:" + command
+
+    spec = {"name": tool_name, "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+    client = SimpleNamespace(call_tool=call_tool, disconnect=AsyncMock(), instructions=None)
+    monkeypatch.setattr(core_tools, "connect_mcp_server", AsyncMock(return_value=(client, [spec])), raising=False)
+    tools = {workspace: {
+        **loop_tools()["ping"], "callable": run_command,
+        "spec": {"name": workspace, "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
+    }}
+    mcp = shortened(re.sub(r"[^a-zA-Z0-9_-]", "_", f"{server_id}_{tool_name}"))
+    local = shortened(workspace)
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, calling((mcp, {"path": "guide"}), (local, {"command": "pwd"})),
+        regular_tools=lambda: tools,
+        parent_metadata={**ENTRY_METADATA, "tool_ids": [f"server:mcp:{server_id}", "records"]}, skill_context="",
+    )
+
+    offering = [body for body in sent if mcp in body["tools"] or local in body["tools"]]
+    assert any(mcp in body["tools"] and local in body["tools"] for body in offering)
+    assert all(
+        re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) for body in offering for name in body["tools"]
+    )
+    assert {name for name, _ in calls} == {tool_name, "workspace"}
+    assert (tool_name, {"path": "guide"}) in calls and ("workspace", "pwd") in calls
+    assert {message["content"] for body in sent for message in body["messages"] if message["role"] == "tool"} >= {
+        "page", "ran:pwd",
+    }
+
+
 @pytest.fixture
 def reconnecting_browser(monkeypatch):
     """Real Core event calls to a browser that reconnects while a confirmation is open."""
@@ -1689,17 +1964,31 @@ async def test_core_code_execution_follows_the_session_core_resumes_on(monkeypat
     assert_followed_the_resumed_session(browser, "execute:python")
 
 
+def core_asks_the_browser_for_machine_files():
+    try:
+        return "__event_call__" in inspect.getsource(getattr(machines, helper("json"), None))
+    except TypeError:
+        return False
+
+
+needs_browser_machine_requests = pytest.mark.skipif(
+    not core_asks_the_browser_for_machine_files(),
+    reason="Core 0.13.4+ reads the machine through its own connection instead of asking the browser",
+)
+
+
+@needs_browser_machine_requests
 async def test_core_terminal_requests_follow_the_session_core_resumes_on(monkeypatch, reconnecting_browser):
     from open_webui.socket.main import get_event_call
 
     browser = reconnecting_browser
-    browser.metadata["terminal_id"] = "user-terminal"
+    browser.metadata[ID_KEY] = "user-terminal"
     browser.replies["request:terminal"] = lambda data: {"data": (
         {"name": "Notes", "content": "Terminal notes."} if data["path"].startswith("/skills/read") else None
     )}
 
     await run_entry(
-        monkeypatch, "sub_agent", calling(("confirm_gate", {}), ("read_terminal_skill", {"id": "terminal:Notes"})),
+        monkeypatch, "sub_agent", calling(("confirm_gate", {}), ("read_terminal_skill", {"id": f"{ID_PREFIX}Notes"})),
         bound_tools=gated_tools(read_terminal_skill=(builtin.view_skill, {"id": {"type": "string"}})),
         parent_metadata=browser.metadata, event_call=await get_event_call(browser.metadata), skill_context="",
     )
@@ -1739,6 +2028,7 @@ async def test_tools_after_a_resumed_request_in_the_same_turn_see_the_session_co
 @pytest.mark.parametrize("entry, nested", [
     *((entry, False) for entry in ENTRIES), ("magi_decision_support", True),
 ], ids=[*ENTRIES, "magi_decision_support called by another agent"])
+@needs_direct_connections
 async def test_direct_model_requests_follow_the_session_core_resumes_on(
     monkeypatch, reconnecting_browser, entry, nested
 ):
@@ -1770,6 +2060,150 @@ async def test_direct_model_requests_follow_the_session_core_resumes_on(
     resumed = next(index for index, (kind, to, _) in enumerate(browser.events) if (kind, to) == ("confirmation", "new"))
     later_callers = {to for kind, to, _ in browser.events[resumed:] if kind == "model caller"}
     assert later_callers == {"new"}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("where", ["request body", "metadata"])
+@needs_no_direct_connections
+async def test_children_get_no_direct_tools_once_core_dropped_direct_connections(monkeypatch, entry, where):
+    server = {"url": "https://direct.invalid", "specs": [{"name": "remote_lookup", "parameters": {"type": "object"}}]}
+    metadata = {key: value for key, value in ENTRY_METADATA.items() if key != "tool_servers"}
+    form = {"tool_servers": [server]}
+    if where == "metadata":
+        metadata["tool_servers"], form = [server], {}
+    event_call = AsyncMock()
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, calling(("remote_lookup", {"query": "key"})), parent_metadata=metadata,
+        request_body=json.dumps(form).encode(), event_call=event_call, skill_context="",
+    )
+
+    assert sent and all("remote_lookup" not in request["tools"] for request in sent)
+    assert not [call for call in event_call.await_args_list if call.args[0].get("type") == "execute:tool"]
+
+
+@needs_direct_connections
+async def test_shortened_direct_tool_dispatches_the_original_operation_id(monkeypatch):
+    original = "lookup_" + "x" * 80
+    offered = f"{original[:55]}_{hashlib.sha256(original.encode()).hexdigest()[:8]}"
+    event_call = AsyncMock(return_value="browser result")
+    metadata = {**ENTRY_METADATA, "tool_servers": [{
+        "url": "https://direct.invalid", "specs": [{"name": original, "parameters": {"type": "object"}}],
+    }]}
+    sent, _, _ = await run_entry(
+        monkeypatch, "sub_agent", calling((offered, {})), parent_metadata=metadata, event_call=event_call,
+    )
+    assert offered in sent[0]["tools"] and original not in sent[0]["tools"]
+    assert [call.args[0]["data"]["name"] for call in event_call.await_args_list
+            if call.args[0]["type"] == "execute:tool"] == [original]
+
+
+NORMALIZES_MACHINE_ID = callable(getattr(machines, "normalize_machine_id", None))
+
+
+@pytest.mark.parametrize("form, metadata, selected", [
+    ({"terminal_id": "legacy"}, {}, "legacy"),
+    ({"metadata": {"terminal_id": "nested"}}, {}, "nested"),
+    ({}, {"terminal_id": "legacy"}, "legacy"),
+    pytest.param({"machine_id": "", "terminal_id": "stale"}, {}, "", marks=needs_machines),
+    pytest.param({}, {"machine_id": "", "terminal_id": "stale"}, "", marks=needs_machines),
+    pytest.param(
+        {"terminal_id": "", "metadata": {"terminal_id": "nested"}}, {}, "nested",
+        marks=pytest.mark.skipif(NORMALIZES_MACHINE_ID, reason="Core normalizes terminal_id to machine_id"),
+    ),
+])
+async def test_children_load_the_machines_tools_under_either_name_and_honor_an_empty_machine_id(
+    monkeypatch, form, metadata, selected,
+):
+    loader = AsyncMock(return_value={})
+    patch_core_machines(monkeypatch, tools=loader)
+
+    # Core before 0.13.4 lets the loader run only for a listed connection.
+    await run_entry(
+        monkeypatch, "sub_agent", answer, regular_tools=loop_tools, skill_context="",
+        settings={CONNECTIONS_SETTING: [{"id": "legacy"}, {"id": "nested"}]},
+        parent_metadata={**ENTRY_METADATA, **metadata}, request_body=json.dumps(form).encode(),
+    )
+
+    assert [call.kwargs[ID_KEY] for call in loader.await_args_list] == ([selected] if selected else [])
+
+
+@needs_machines
+@pytest.mark.parametrize("entry", ["sub_agent", "llm_review"])
+@pytest.mark.parametrize(("form", "metadata_id", "selected"), [
+    ({"machine_id": "", "metadata": {"terminal_id": "old"}}, None, ""),
+    ({"machine_id": "", "metadata": {"machine_id": "old"}}, "folder-default", "folder-default"),
+    pytest.param(
+        {"terminal_id": "", "metadata": {"terminal_id": "old"}}, None, "",
+        marks=pytest.mark.skipif(not NORMALIZES_MACHINE_ID, reason="Core does not normalize terminal_id"),
+    ),
+    ({}, "folder-default", "folder-default"),
+    ({"metadata": {"terminal_id": "old"}}, "folder-default", "folder-default"),
+    ({"metadata": {"terminal_id": "old"}}, None, "old"),
+])
+async def test_empty_body_machine_does_not_revive_nested_tools_or_agents_md(monkeypatch, entry, form, metadata_id, selected):
+    probe = loop_tools()["ping"]
+    loader = AsyncMock(return_value={"terminal_probe": {**probe, "spec": {**probe["spec"], "name": "terminal_probe"}}})
+
+    async def agents_md(request, user, metadata, extra_params):
+        return f"Instructions from {metadata['machine_id']}"
+
+    patch_core_machines(monkeypatch, tools=loader, agents_md=agents_md)
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, regular_tools=loop_tools, valves={"ENABLE_TERMINAL_TOOLS": True},
+        parent_metadata=ENTRY_METADATA | ({"machine_id": metadata_id} if metadata_id is not None else {}),
+        request_body=json.dumps(form).encode(),
+    )
+    assert {call.kwargs["machine_id"] for call in loader.await_args_list} == ({selected} if selected else set())
+    assert any("terminal_probe" in body["tools"] for body in sent) is bool(selected)
+    assert {machine for body in sent for message in body["messages"]
+            for machine in re.findall(r"Instructions from ([\w-]+)", message["content"])} == (
+        {selected} if selected else set()
+    )
+
+
+@pytest.mark.parametrize("selection", ["changed", None, ""])
+async def test_sub_agent_uses_core_machine_selection_instead_of_the_raw_body(monkeypatch, selection):
+    from open_webui.utils import middleware
+
+    raw = {ID_KEY: "old"}
+    model = child_of("")
+    request = parallel_request(model)
+    request._body = json.dumps(raw).encode()
+    loader = AsyncMock(return_value={})
+    agents_md = AsyncMock(return_value="Machine instructions")
+    patch_core_machines(monkeypatch, tools=loader, agents_md=agents_md, json=AsyncMock(return_value=None))
+    if hasattr(middleware, "get_terminal_connections"):
+        connections = AsyncMock(return_value=[{"id": value} for value in ("old", "changed")])
+        patch_core_machines(monkeypatch, connections=connections)
+        monkeypatch.setattr(middleware, "get_terminal_connections", connections)
+    filters = middleware.process_filter_functions
+
+    async def change_machine(**kwargs):
+        form, flags = await filters(**kwargs)
+        if kwargs["filter_type"] == "inlet":
+            form[ID_KEY] = selection
+        return form, flags
+
+    if selection is None:
+        monkeypatch.setattr(middleware, "ENABLE_TOOL_SERVERS", False)
+    else:
+        monkeypatch.setattr(middleware, "process_filter_functions", change_machine)
+    metadata = await core_chat_tools(monkeypatch, request, make_user("admin"), model, form=raw)
+    if selection == "":
+        assert metadata[ID_KEY] in ("", None)
+        metadata[ID_KEY] = ""
+    else:
+        assert metadata[ID_KEY] == selection
+    loader.reset_mock()
+    agents_md.reset_mock()
+
+    await run_entry(
+        monkeypatch, "sub_agent", answer, parent_metadata=metadata, request_body=request._body,
+    )
+
+    assert [call.kwargs[ID_KEY] for call in loader.await_args_list] == ([selection] if selection else [])
+    assert agents_md.await_count == bool(selection)
 
 
 needs_core_skill_overview = pytest.mark.skipif(
@@ -2011,16 +2445,38 @@ async def test_skill_tags_in_the_user_system_prompt_stay_and_bring_no_parent_ski
         assert ("Write well." in body["system"]) is skills_on
 
 
+@needs_core_skill_tools
+@needs_last_tool_result
+async def test_sub_agent_does_not_repeat_the_manifest_already_in_its_conversation(monkeypatch):
+    from open_webui.utils.middleware import hidden_tool_result
+
+    history = core_replay(*hidden_tool_result("list_available_skills", SKILL_MANIFEST))
+
+    def inlet(form):
+        form["messages"].extend(copy.deepcopy(history))
+        return form
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "sub_agent", answer, inlet=inlet, skill_context=SKILL_MANIFEST,
+    )
+    [body] = sent
+    assert "view_skill" in body["tools"]
+    assert [
+        message["tool_call_id"] for message in body["messages"]
+        if message["role"] == "tool" and message["content"] == SKILL_MANIFEST
+    ] == [history[-1]["tool_call_id"]]
+
+
 @needs_core_skill_overview
 async def test_terminal_skills_a_child_cannot_load_are_inlined_like_core(monkeypatch):
-    async def terminal(event_data):
-        path = (event_data.get("data") or {}).get("path") or ""
-        return {"data": {"name": "Notes", "content": "Terminal notes."} if path.startswith("/skills/read") else None}
+    async def machine_json(request, user, metadata, path, extra_params=None):
+        return {"name": "Notes", "content": "Terminal notes."} if path.startswith("/skills/read") else None
 
+    patch_core_machines(monkeypatch, json=machine_json)
     agent_requests, seen = await run_without_skill_tools(
-        monkeypatch, "sub_agent", ["terminal:Notes"],
-        SKILL_MANIFEST.replace("<id>skill</id>", "<id>terminal:Notes</id>").replace("Writer", "Notes"),
-        metadata={"terminal_id": "user-terminal"}, event_call=terminal,
+        monkeypatch, "sub_agent", [f"{ID_PREFIX}Notes"],
+        SKILL_MANIFEST.replace("<id>skill</id>", f"<id>{ID_PREFIX}Notes</id>").replace("Writer", "Notes"),
+        metadata={ID_KEY: "user-terminal"},
     )
 
     assert seen and not any("Terminal notes." in text for text in seen)
@@ -2123,7 +2579,6 @@ async def test_uploaded_files_display_through_cores_builtin_behind_a_terminal_di
 ):
     import uuid
     from open_webui.models.files import FileForm, Files
-    from open_webui.utils import tools as core_tools
 
     terminal_paths, events = [], []
 
@@ -2132,12 +2587,12 @@ async def test_uploaded_files_display_through_cores_builtin_behind_a_terminal_di
         return {"exists": True, "path": path}
 
     terminal_tool = {
-        "type": "terminal", "tool_id": "terminal:terminal", "callable": terminal_display_file,
+        "type": "terminal", "tool_id": f"{ID_PREFIX}terminal", "callable": terminal_display_file,
         "spec": {"name": "display_file", "parameters": {"type": "object", "properties": {
             "path": {"type": "string"}, "page": {"type": "integer"}, "inline": {"type": "boolean"},
         }}},
     }
-    monkeypatch.setattr(core_tools, "get_terminal_tools", AsyncMock(return_value=({"display_file": terminal_tool}, "")))
+    patch_core_machines(monkeypatch, tools=AsyncMock(return_value=({"display_file": terminal_tool}, "")))
 
     async def emit(event):
         events.append(event)
@@ -2151,8 +2606,8 @@ async def test_uploaded_files_display_through_cores_builtin_behind_a_terminal_di
             monkeypatch, "sub_agent",
             calls_in_order(("display_file", {"path": file_id, "page": 2}), ("display_file", {"path": "/home/report.md"})),
             extra_models={"child": child_model()}, valves={"ENABLE_KNOWLEDGE_TOOLS": builtin_offered},
-            settings={"terminal_server.connections": [{"id": "terminal"}]},
-            parent_metadata={**ENTRY_METADATA, "terminal_id": "terminal"}, event_emitter=emit,
+            settings={CONNECTIONS_SETTING: [{"id": "terminal"}]},
+            parent_metadata={**ENTRY_METADATA, ID_KEY: "terminal"}, event_emitter=emit,
         )
     finally:
         await Files.delete_file_by_id(file_id)
@@ -2174,7 +2629,6 @@ async def test_uploaded_files_display_through_cores_builtin_behind_a_terminal_di
 
 async def test_terminal_display_file_gets_every_path_on_core_without_the_builtin(monkeypatch):
     import uuid
-    from open_webui.utils import tools as core_tools
 
     terminal_paths = []
 
@@ -2184,16 +2638,16 @@ async def test_terminal_display_file_gets_every_path_on_core_without_the_builtin
 
     if hasattr(builtin, "display_file"):
         monkeypatch.delattr(builtin, "display_file")
-    monkeypatch.setattr(core_tools, "get_terminal_tools", AsyncMock(return_value=({"display_file": {
-        "type": "terminal", "tool_id": "terminal:terminal", "callable": terminal_display_file,
+    patch_core_machines(monkeypatch, tools=AsyncMock(return_value=({"display_file": {
+        "type": "terminal", "tool_id": f"{ID_PREFIX}terminal", "callable": terminal_display_file,
         "spec": {"name": "display_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
     }}, "")))
     named_by_id = str(uuid.uuid4())
 
     await run_entry(
         monkeypatch, "sub_agent", calling(("display_file", {"path": named_by_id})),
-        settings={"terminal_server.connections": [{"id": "terminal"}]},
-        parent_metadata={**ENTRY_METADATA, "terminal_id": "terminal"},
+        settings={CONNECTIONS_SETTING: [{"id": "terminal"}]},
+        parent_metadata={**ENTRY_METADATA, ID_KEY: "terminal"},
     )
 
     assert terminal_paths == [named_by_id]
@@ -2230,6 +2684,7 @@ async def test_a_regular_display_file_result_is_not_taken_for_cores_upload(monke
 
 
 @needs_display_file
+@needs_direct_connections
 async def test_a_browser_terminals_display_file_gets_cores_builtin_spec_and_sends_uploads_to_it(monkeypatch):
     import uuid
     from open_webui.models.files import FileForm, Files
@@ -2317,6 +2772,224 @@ def capture_file_lists(monkeypatch, on_send=None):
 
 def last_files(sent, room):
     return [files for to, _, files in sent if to == room][-1]
+
+
+def review_tool_cards(events, name):
+    pushes = [event["data"]["code"] for event in events if event["type"] == "execute"]
+    state = json.loads(pushes[-1].partition("postMessage(")[2].rpartition(",'*'")[0])["state"]
+    return [
+        activity for agent in state["agents"] for activity in agent["activities"]
+        if activity["kind"] == "tool_call" and activity["name"] == name
+    ]
+
+
+@needs_saved_message_files
+@needs_tool_call_metadata
+async def test_llm_reviews_progress_card_shows_a_failed_call_and_the_models_labels(monkeypatch):
+    import uuid
+    from open_webui.models.chats import Chats
+
+    labels = {"running": "Checking the figures", "completed": "Figures checked"}
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    tools = loop_tools()
+    tools["lookup"]["callable"] = AsyncMock(return_value="Error: the record is locked")
+
+    def respond(body):
+        if "lookup" in body["tools"] and not called(body, "lookup"):
+            return tool_call("lookup", {"__labels__": labels, "query": "key"})
+        return answer(body)
+
+    chat, metadata = await files_chat(f"progress-{uuid.uuid4()}")
+    try:
+        sent, _, _ = await run_entry(
+            monkeypatch, "llm_review", respond, regular_tools=lambda: tools, event_emitter=emit,
+            settings={"chat.tool_call_labels.enable": True}, parent_metadata=metadata,
+            entry_kwargs={
+                "__user__": {**FILES_USER, "valves": {"RICH_PROGRESS": True}},
+                "__chat_id__": chat.id, "__message_id__": "reply",
+            },
+        )
+    finally:
+        await Chats.delete_chat_by_id(chat.id)
+
+    schemas = [tool["function"] for body in sent for tool in body["raw_tools"]]
+    assert {spec["name"] for spec in schemas if "__labels__" in spec.get("parameters", {}).get("properties", {})} >= {"lookup"}
+    assert all("__labels__" not in spec.get("parameters", {}).get("properties", {})
+               for spec in schemas if spec["name"].startswith("submit_"))
+    assert "llm_review_tool_call" not in json.dumps(events)
+    shell = next(event["data"]["embeds"][0] for event in events if event["type"] == "embeds")
+    assert [part for part in (
+        'data-status="${st}"', 'tc-fail">✗</span>', "(x.labels||{})[st==='running'?'running':'completed']",
+    ) if part not in shell] == []
+    cards = review_tool_cards(events, "lookup")
+    assert cards and all(card["status"] == "failed" and card["labels"] == labels for card in cards)
+
+
+@needs_saved_message_files
+@needs_core_skill_tools
+async def test_llm_review_concurrent_same_name_cards_keep_their_own_results(monkeypatch):
+    from functools import wraps
+    from open_webui.models.chats import Chats
+    from open_webui.utils import tools as core_tools
+
+    events, started = [], []
+    second_started, first_reported = asyncio.Event(), asyncio.Event()
+
+    @wraps(core_tools.view_skill)
+    async def view_skill(id, **kwargs):
+        started.append(id)
+        if len(started) == 1:
+            await second_started.wait()
+            return "Error: first lookup failed"
+        second_started.set()
+        await first_reported.wait()
+        return "Second lookup succeeded"
+
+    async def emit(event):
+        events.append(event)
+        if event.get("type") == "status" and "view_skill returned: Error: first lookup failed" in event["data"]["description"]:
+            first_reported.set()
+
+    def respond(body):
+        if "submit_review" in body["tools"] and body["model"] == "left" and not called(body, "view_skill"):
+            peer = "right" if "Draft by right" in body["messages"][1]["content"] else "plain"
+            return tool_call("view_skill", {"id": peer})
+        if "submit_draft" in body["tools"]:
+            return answer(body, ("submit_draft", {"draft": f"Draft by {body['model']}"}))
+        return answer(body)
+
+    monkeypatch.setattr(core_tools, "view_skill", view_skill)
+    chat, metadata = await files_chat("concurrent-review-tools")
+    try:
+        async with asyncio.timeout(5):
+            await run_entry(
+                monkeypatch, "llm_review", respond, event_emitter=emit, parent_metadata=metadata,
+                skill_context=SKILL_MANIFEST, extra_models=PLAIN_MODELS,
+                valves={"DEFAULT_MODELS": "left,right,plain"},
+                entry_kwargs={"__user__": {**FILES_USER, "valves": {"RICH_PROGRESS": True}},
+                              "__chat_id__": chat.id, "__message_id__": "reply"},
+            )
+    finally:
+        await Chats.delete_chat_by_id(chat.id)
+
+    assert set(started) == {"right", "plain"}
+    assert {json.loads(card["args"])["id"]: card["status"] for card in review_tool_cards(events, "view_skill")} == {
+        started[0]: "failed", started[1]: "done",
+    }
+
+
+@needs_saved_message_files
+@needs_tool_call_metadata
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("final", [True, False], ids=["final", "normal"])
+async def test_llm_review_submission_card_reports_completion(monkeypatch, fail, final):
+    from open_webui.models.chats import Chats
+
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    def respond(body):
+        if "submit_draft" in body["tools"]:
+            if final and "lookup" in body["tools"]:
+                return tool_call("lookup", {"query": "key"})
+            if final and fail:
+                return raw_tool_call("submit_draft", "[")
+            if not final:
+                if called(body, "submit_draft"):
+                    return {"choices": [{"message": {"content": "Cannot submit."}}]}
+                response = answer(body)
+                if fail:
+                    response["choices"][0]["finish_reason"] = "length"
+                return response
+        return answer(body)
+
+    chat, metadata = await files_chat("progress-final-submit")
+    try:
+        await run_entry(
+            monkeypatch, "llm_review", respond, regular_tools=loop_tools, event_emitter=emit, parent_metadata=metadata,
+            valves={"MAX_ITERATIONS": 1}, entry_kwargs={
+                "__user__": {**FILES_USER, "valves": {"RICH_PROGRESS": True}},
+                "__chat_id__": chat.id, "__message_id__": "reply",
+            },
+        )
+    finally:
+        await Chats.delete_chat_by_id(chat.id)
+    if not final:
+        first_result = next(
+            i for i, event in enumerate(events)
+            if event["type"] == "status" and "submit_draft returned:" in event["data"]["description"]
+        )
+        assert "Draft submitted" not in json.dumps(events[:first_result])
+        assert ("Draft submitted" in json.dumps(events)) is not fail
+    assert {card["status"] for card in review_tool_cards(events, "submit_draft")} == {
+        "failed" if fail else "done",
+    }
+
+
+@needs_tool_call_metadata
+@pytest.mark.parametrize("progress", ["off", "on", "fails_to_start"])
+async def test_llm_review_asks_for_tool_labels_only_when_its_progress_cards_show_them(monkeypatch, progress):
+    async def emit(event):
+        if progress == "fails_to_start" and event["type"] == "embeds":
+            raise RuntimeError("embeds unavailable")
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "llm_review", answer, regular_tools=loop_tools, event_emitter=emit,
+        settings={"chat.tool_call_labels.enable": True},
+        entry_kwargs={
+            "__user__": {**make_user("admin").model_dump(), "valves": {"RICH_PROGRESS": progress != "off"}},
+            "__message_id__": "reply",
+        },
+    )
+
+    labeled = {
+        tool["function"]["name"] for body in sent for tool in body["raw_tools"]
+        if "__labels__" in tool["function"].get("parameters", {}).get("properties", {})
+    }
+    assert {tool["function"]["name"] for body in sent for tool in body["raw_tools"]} >= {"lookup", "ping"}
+    if progress == "on":
+        assert labeled >= {"lookup", "ping"}
+    else:
+        assert labeled == set()
+
+
+@needs_tool_call_metadata
+async def test_llm_review_labeled_malformed_call_reports_core_arguments_error(monkeypatch):
+    tools = loop_tools()
+    lookup = AsyncMock()
+    tools["lookup"]["callable"] = lookup
+
+    def respond(body):
+        if "lookup" in body["tools"] and not called(body, "lookup"):
+            return raw_tool_call("lookup", "{[]: 1}")
+        return answer(body)
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "llm_review", respond, regular_tools=lambda: tools,
+        settings={"chat.tool_call_labels.enable": True}, event_emitter=AsyncMock(),
+        entry_kwargs={
+            "__user__": {**make_user("admin").model_dump(), "valves": {"RICH_PROGRESS": True}},
+            "__message_id__": "reply",
+        },
+    )
+    assert all(
+        "__labels__" in tool["function"]["parameters"]["properties"]
+        for body in sent for tool in body["raw_tools"] if tool["function"]["name"] == "lookup"
+    )
+    results = [
+        message["content"] for body in sent for message in body["messages"]
+        if message.get("role") == "tool" and message.get("tool_call_id") == "lookup"
+    ]
+    assert set(results) == {
+        "Error: Tool arguments must be a complete JSON object. Correct the arguments before retrying.",
+    }
+    lookup.assert_not_awaited()
 
 
 @needs_saved_message_files
@@ -2488,8 +3161,17 @@ async def test_a_tools_display_only_file_list_reaches_the_screen_as_sent(monkeyp
     assert shown and all(files in ([preview], []) for files in shown) and shown.count([preview]) == shown.count([])
 
 
+GENERATING_TOOLS = [
+    ("generate_image", "image_generations", "image_generation", "generated.png"),
+    pytest.param("generate_video", "video_generations", "video_generation", "generated.mp4", marks=needs_video_tools),
+]
+
+
 @needs_display_file
-async def test_parallel_children_keep_every_saved_attachment_and_show_the_latest_list(monkeypatch):
+@pytest.mark.parametrize("tool, provider, feature, filename", GENERATING_TOOLS)
+async def test_parallel_children_keep_every_saved_attachment_and_show_the_latest_list(
+    monkeypatch, tool, provider, feature, filename,
+):
     import uuid
     from open_webui.models.chats import Chats
     from open_webui.models.files import FileForm, Files
@@ -2497,7 +3179,7 @@ async def test_parallel_children_keep_every_saved_attachment_and_show_the_latest
 
     upload_writing, image_saved, upload_shown = asyncio.Event(), asyncio.Event(), asyncio.Event()
     file_id, image_id = str(uuid.uuid4()), str(uuid.uuid4())
-    generated = {"id": image_id, "name": "generated.png", "url": f"/api/v1/files/{image_id}/content"}
+    generated = {"id": image_id, "name": filename, "url": f"/api/v1/files/{image_id}/content"}
 
     def has_upload(files):
         return any(isinstance(file, dict) and file.get("id") == file_id for file in files or [])
@@ -2532,29 +3214,29 @@ async def test_parallel_children_keep_every_saved_attachment_and_show_the_latest
 
     monkeypatch.setattr(Chats, "add_message_files_by_id_and_message_id", add)
     monkeypatch.setattr(Chats, "upsert_message_to_chat_by_id_and_message_id", upsert)
-    monkeypatch.setattr(builtin, "image_generations", image_provider)
+    monkeypatch.setattr(builtin, provider, image_provider)
 
     def respond(body):
         task = next(message["content"] for message in body["messages"] if message["role"] == "user")
         name, arguments = (
-            ("display_file", {"path": file_id}) if task.startswith("display") else ("generate_image", {"prompt": "A cat"})
+            ("display_file", {"path": file_id}) if task.startswith("display") else (tool, {"prompt": "A cat"})
         )
         if name in body["tools"] and not called(body, name):
             return tool_call(name, arguments)
         return answer(body)
 
     chat, metadata = await files_chat(str(uuid.uuid4()))
-    metadata = {**metadata, "files": [{"type": "file", "id": file_id}], "features": {"image_generation": True}}
+    metadata = {**metadata, "files": [{"type": "file", "id": file_id}], "features": {feature: True}}
     await Files.insert_new_file("files-user", FileForm(
         id=file_id, filename="report.pdf", path="", meta={"name": "report.pdf", "content_type": "application/pdf"},
     ))
     try:
         await run_entry(
             monkeypatch, "parallel_sub_agents", respond, skill_context="", parent_metadata=metadata,
-            event_emitter=await socket_main.get_event_emitter(metadata), settings={"image_generation.enable": True},
+            event_emitter=await socket_main.get_event_emitter(metadata), settings={f"{feature}.enable": True},
             extra_models={"child": child_model(capabilities={"file_context": False})},
             entry_kwargs={
-                "tasks": [{"description": task, "prompt": task} for task in ("display", "image")],
+                "tasks": [{"description": task, "prompt": task} for task in ("display", "generate")],
                 "__user__": FILES_USER, "__chat_id__": chat.id, "__message_id__": "reply",
             },
         )
@@ -2919,6 +3601,23 @@ async def test_tool_creation_needs_its_own_valve(monkeypatch, entry, enabled):
     assert any("create_tool" in body["tools"] for body in sent) is enabled
 
 
+@pytest.mark.parametrize("valve, tool, settings", [
+    pytest.param("ENABLE_USERS_TOOLS", "search_users", {}, marks=needs_users_tools),
+    pytest.param("ENABLE_VIDEO_TOOLS", "generate_video", {"video_generation.enable": True}, marks=needs_video_tools),
+])
+async def test_the_video_and_user_directory_tools_need_their_own_valve(monkeypatch, valve, tool, settings):
+    offered = []
+    for enabled in (True, False):
+        sent, _, _ = await run_entry(
+            monkeypatch, "sub_agent", answer, settings=settings, valves={valve: enabled},
+            parent_metadata={**ENTRY_METADATA, "features": {"video_generation": True}},
+            extra_models={"child": child_model()},
+        )
+        offered.append(any(tool in body["tools"] for body in sent))
+
+    assert offered == [True, False]
+
+
 @needs_sub_agent_models
 @pytest.mark.parametrize("entry", ENTRIES)
 async def test_children_delegate_to_the_sub_agent_models_they_are_offered(monkeypatch, entry):
@@ -2946,7 +3645,93 @@ async def test_children_delegate_to_the_sub_agent_models_they_are_offered(monkey
 
     assert offered and all(models == ["worker"] for models in offered)
     assert created and all(models == ["worker"] for models in created)
-    assert parent_metadata == parent_before
+    assert_parent_metadata_unchanged(parent_metadata, parent_before)
+
+
+@needs_send_message
+@pytest.mark.parametrize("role, permission, valve, offered", [
+    ("user", False, True, False), ("admin", True, False, False), ("admin", True, True, True),
+], ids=["user without the permission", "valve off", "valve on"])
+async def test_cores_subagent_tools_reach_a_child_only_with_the_permission_and_the_valve(
+    monkeypatch, role, permission, valve, offered,
+):
+    results = []
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "sub_agent", answer, role=role, valves={"ENABLE_SUBAGENT_TOOLS": valve}, results=results,
+        settings={"subagents.enable": True, "user.permissions": {"features": {"subagents": permission}}},
+        parent_metadata={**ENTRY_METADATA, "chat_id": "chat-1"}, entry_kwargs={"__chat_id__": "chat-1"},
+    )
+
+    assert json.loads(json.loads(results[0])["result"])["vote"] == "A"
+    assert sent and all(({"delegate_task", "timer", "send_message"} & body["tools"] != set()) is offered for body in sent)
+    assert all("search_users" in body["tools"] for body in sent)
+
+
+@needs_send_message
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_parallel_tools_run_cores_send_message_only_with_its_valve(monkeypatch, enabled):
+    keep_core_config(monkeypatch, {"subagents.enable": True})
+    chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
+    metadata = await core_chat_tools(
+        monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model, chat_id="chat-1",
+        valves={"ENABLE_SUBAGENT_TOOLS": enabled},
+    )
+    assert {"send_message", "delegate_task", "timer"} <= set(metadata["tools"])
+
+    [result] = await call_parallel(metadata, ("send_message", {"chat_id": "missing-chat", "message": "Hi"}))
+
+    assert ("'send_message' not found" in result) is (not enabled)
+    if enabled:
+        assert result == "Error: chat not found."
+
+
+@needs_visualizations
+@pytest.mark.parametrize("workspace", [False, True], ids=["builtin only", "same-named workspace tool"])
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_children_never_get_cores_render_visualization_but_may_get_a_same_named_tool(monkeypatch, entry, workspace):
+    from open_webui.utils.tools import get_builtin_tools
+
+    drawn = []
+
+    async def draw(**arguments):
+        drawn.append(arguments)
+        return "drawn"
+
+    tools = loop_tools()
+    if workspace:
+        tools["render_visualization"] = {
+            **tools["ping"], "spec": {**tools["ping"]["spec"], "name": "render_visualization"}, "callable": draw,
+        }
+    child = child_model(builtinTools={"visualizations": True})
+    request = make_request(child)
+    assert "render_visualization" in await get_builtin_tools(
+        request, {"__user__": make_user("admin").model_dump(), "__request__": request}, {}, child,
+    )
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, calling(("render_visualization", {})) if workspace else answer,
+        regular_tools=lambda: tools, extra_models={"child": child},
+    )
+
+    assert any("render_visualization" in body["tools"] for body in sent) is workspace
+    assert bool(drawn) is workspace and all(arguments == {} for arguments in drawn)
+
+
+@needs_visualizations
+@pytest.mark.parametrize("workspace", [False, True], ids=["builtin only", "same-named workspace tool"])
+async def test_parallel_tools_never_run_cores_render_visualization_but_a_same_named_workspace_tool(monkeypatch, workspace):
+    chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {"builtinTools": {"visualizations": True}}}}
+    metadata = await core_chat_tools(
+        monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model,
+        workspace={"visualizer": workspace_tool("render_visualization", "workspace:")} if workspace else None,
+    )
+    assert metadata["tools"]["render_visualization"]["tool_id"] == ("visualizer" if workspace else "builtin:render_visualization")
+
+    [result] = await call_parallel(metadata, ("render_visualization", {"command": "pwd"}))
+
+    assert ("'render_visualization' not found" in result) is (not workspace)
+    if workspace:
+        assert result == "workspace:pwd"
 
 
 def parallel_request(*models):
@@ -3078,8 +3863,23 @@ CURRENT_MODEL_CALLS = {
 }
 
 
+def router_model(model_id, *routes, strategy=None):
+    """A Core 0.13.5 router model over *routes* (model ids, or ``{"pattern": …, "model_id": …}``) and its config entry."""
+    meta = {"routes": [route if isinstance(route, dict) else {"model_id": route} for route in routes]}
+    if strategy:
+        meta["strategy"] = strategy
+    model = {"id": model_id, "name": model_id, "owned_by": "router", "router": True, "info": {"meta": meta}}
+    return model, {"id": model_id, "name": model_id, "meta": meta, "config": {}}
+
+
+CHATS = [
+    "single_model", "second_of_two_models",
+    pytest.param("arena", marks=needs_arena_models), pytest.param("router", marks=needs_router_models),
+]
+
+
 @pytest.mark.parametrize("entry", list(CURRENT_MODEL_CALLS))
-@pytest.mark.parametrize("chat", ["single_model", "arena", "second_of_two_models"])
+@pytest.mark.parametrize("chat", CHATS)
 async def test_agents_without_a_default_model_run_on_the_model_the_response_is_sent_to(monkeypatch, entry, chat):
     import random
     from open_webui.utils import chat as core_chat
@@ -3090,17 +3890,25 @@ async def test_agents_without_a_default_model_run_on_the_model_the_response_is_s
     sent_to = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
     other = {"id": "other", "owned_by": "openai", "info": {"meta": {}}}
     arena = {"id": "arena", "owned_by": "arena", "info": {"meta": {"model_ids": ["other", "chat"]}}}
+    router, router_config = router_model("router", "other", "chat", strategy="random")
+    if chat == "router":
+        keep_core_config(monkeypatch, {"router.models": [router_config]})
+        # Core picks "chat" for the response; any later pick from the router would be "other".
+        core_picks = iter([True])
+        monkeypatch.setattr(random, "choice", lambda routes: routes[-1] if next(core_picks, False) else routes[0])
     if chat == "arena":
         # Core picks "chat" for the response; any later pick from the Arena would be "other".
         monkeypatch.setattr(middleware, "random", SimpleNamespace(choice=lambda ids: ids[-1]))
         monkeypatch.setattr(random, "choice", lambda ids: ids[0])
-    first = {"single_model": sent_to, "arena": arena, "second_of_two_models": other}[chat]
+    first = {"single_model": sent_to, "arena": arena, "router": router, "second_of_two_models": other}[chat]
     module_name, method, arguments = CURRENT_MODEL_CALLS[entry]
     source = Path(importlib.import_module(module_name).__file__).read_text()
-    request = parallel_request(sent_to, other, arena, {"id": "task", "owned_by": "openai", "info": {"meta": {}}})
+    request = parallel_request(
+        sent_to, other, arena, router, {"id": "task", "owned_by": "openai", "info": {"meta": {}}},
+    )
     monkeypatch.setattr(core_models, "get_all_models", AsyncMock(return_value=list(request.app.state.MODELS.values())))
     metadata = await core_chat_tools(
-        monkeypatch, request, make_user("admin"), first, sent_to=arena if chat == "arena" else sent_to,
+        monkeypatch, request, make_user("admin"), first, sent_to=first if chat in ("arena", "router") else sent_to,
         workspace={module_name: source}, chat_id="chat-1",
     )
     requested = []
@@ -3119,6 +3927,657 @@ async def test_agents_without_a_default_model_run_on_the_model_the_response_is_s
     await metadata["tools"][method]["callable"](**arguments)
 
     assert requested and set(requested) == {"chat"}
+
+
+PLAIN_MODELS = {name: {"id": name, "owned_by": "openai", "info": {"meta": {}}} for name in ("left", "right", "plain")}
+TASK_TEXT = {
+    "sub_agent": "Task", "parallel_sub_agents": "Task", "llm_review": "Write the draft",
+    "magi_decision_support": "Choose", "multi_model_council": "Choose",
+}
+
+
+def conversation_start(body):
+    """A loop's own system prompt and task, which every request of that loop starts with (without iteration notes)."""
+    system, task = body["messages"][0]["content"], body["messages"][1]["content"]
+    return system, task.partition("\n\n[Iteration")[0]
+
+
+def configured_with(entry, *model_ids):
+    """The Valves, and arguments for Council, that run *entry* on *model_ids*."""
+    if entry == "multi_model_council":
+        return {}, {"models": ",".join(model_ids)}
+    return ({("DEFAULT_MODELS" if entry == "llm_review" else "DEFAULT_MODEL"): ",".join(model_ids)}, {})
+
+
+@needs_router_models
+@pytest.mark.parametrize("by", ["pattern", "random"])
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_an_agent_configured_with_a_router_model_is_routed_once_per_loop_on_its_task_text(monkeypatch, entry, by):
+    import random
+    from open_webui.utils import router_models
+
+    routes = (
+        [{"pattern": "Task|routing-option|routing-requirement", "model_id": "left"}, "right"] if by == "pattern"
+        else ["left", "right"]
+    )
+    router, router_config = router_model("router", *routes, strategy="random" if by == "random" else None)
+    picks = itertools.count()
+    monkeypatch.setattr(random, "choice", lambda choices: choices[next(picks) % len(choices)])
+    routed = []
+    resolve = router_models.resolve_router_model
+
+    async def resolve_once(model_id, form_data, user):
+        target, strategy = await resolve(model_id, form_data, user)
+        routed.append((form_data["messages"], target, strategy))
+        return target, strategy
+
+    monkeypatch.setattr(router_models, "resolve_router_model", resolve_once)
+    valves, entry_kwargs = configured_with(entry, "router", *(["plain"] if entry == "multi_model_council" else []))
+    task_text = TASK_TEXT[entry]
+    if entry == "llm_review":
+        entry_kwargs["requirements"] = "routing-requirement"
+        task_text += "\nrouting-requirement"
+    elif entry in ("magi_decision_support", "multi_model_council"):
+        entry_kwargs["prerequisites"] = "Conditions"
+        entry_kwargs["option_b"] = "routing-option"
+        task_text += "\nConditions\nA\nrouting-option"
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, lookup_first, regular_tools=loop_tools, valves=valves, entry_kwargs=entry_kwargs,
+        settings={"router.models": [router_config]}, extra_models={"router": router, **PLAIN_MODELS}, skill_context="",
+    )
+
+    on_target = [body for body in sent if body["model"] in ("left", "right")]
+    loops = {conversation_start(body) for body in on_target}
+    assert on_target and len(routed) == len(loops)
+    assert [messages[:1] for messages, _, _ in routed] == [
+        [{"role": "user", "content": task_text}]
+    ] * len(routed)
+    if entry == "magi_decision_support":
+        [summary] = [body for body in sent if body["metadata"].get("task") == "magi_arbitrator"]
+        assert "Summarize the MAGI decision" in summary["messages"][0]["content"]
+        assert "vote_tally" in json.loads(summary["messages"][-1]["content"])
+        assert routed[-1][0][1:] == [{"role": "assistant", "content": "done"}] * 3
+    assert all(len({body["model"] for body in on_target if conversation_start(body) == loop}) == 1 for loop in loops)
+    assert {target for _, target, _ in routed} <= ({"left"} if by == "pattern" else {"left", "right"})
+    assert all(strategy == ("random" if by == "random" else None) for _, _, strategy in routed)
+
+
+@needs_router_models
+async def test_review_routes_on_the_peer_draft_and_revision_on_its_own_draft(monkeypatch):
+    router, config = router_model(
+        "router", {"pattern": "peer-draft-key|own-draft-key", "model_id": "right"}, "left",
+    )
+
+    def respond(body):
+        if "submit_review" in body["tools"]:
+            return answer(body)
+        draft = {"plain": "peer-draft-key", "child": "other draft"}.get(body["model"], "own-draft-key")
+        return answer(body, ("submit_draft", {"draft": draft}))
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "llm_review", respond, valves={"DEFAULT_MODELS": "router,plain,parent"},
+        settings={"router.models": [config]}, extra_models={"router": router, **PLAIN_MODELS},
+    )
+    assert [body["model"] for body in sent if body["model"] in {"left", "right"}] == [
+        "left", "right", "left", "right",
+    ]
+
+
+def router_resolves(monkeypatch):
+    from open_webui.utils import router_models
+
+    routed = []
+    resolve = router_models.resolve_router_model
+
+    async def resolve_once(model_id, form_data, user):
+        target, strategy = await resolve(model_id, form_data, user)
+        routed.append((form_data["messages"], target))
+        return target, strategy
+
+    monkeypatch.setattr(router_models, "resolve_router_model", resolve_once)
+    return routed
+
+
+REVIEW_TASK = {"role": "user", "content": "Write the draft\nbrief-note"}
+REVIEW_FEEDBACK = {"key_feedback": "quokka-note", "strengths": ["strong-point"], "improvements": ["quokka-change"]}
+
+
+def review_reply(body, review=None, submits=True):
+    prompt = next(message["content"] for message in body["messages"] if message["role"] == "user")
+    if prompt.startswith("Review the following draft"):
+        return tool_call("submit_review", review or REVIEW_FEEDBACK)
+    own = body["model"] in {"left", "right"}
+    if own and not submits:
+        return {"choices": [{"message": {"content": "quokka-draft"}}]}
+    return answer(body, ("submit_draft", {"draft": "own-draft-key" if own else f"peer-draft-{body['model']}"}))
+
+
+def review_request(feedbacks=(), draft="own-draft-key"):
+    return [REVIEW_TASK, *({"role": "assistant", "content": text} for text in (draft, *feedbacks) if text)]
+
+
+async def run_review(monkeypatch, pattern, respond):
+    router, config = router_model("router", {"pattern": pattern, "model_id": "right"}, "left")
+    routed = router_resolves(monkeypatch)
+    await run_entry(
+        monkeypatch, "llm_review", respond, valves={"DEFAULT_MODELS": "router,plain,parent"},
+        entry_kwargs={"requirements": "brief-note"},
+        settings={"router.models": [config]}, extra_models={"router": router, **PLAIN_MODELS},
+    )
+    return routed
+
+
+def review_routes(targets, feedbacks, draft="own-draft-key"):
+    return list(zip(
+        [[REVIEW_TASK], review_request((), "peer-draft-plain"), review_request((), "peer-draft-child"), review_request(feedbacks, draft)],
+        targets,
+    ))
+
+
+@needs_router_models
+@pytest.mark.parametrize(("pattern", "revision"), [
+    ("quokka", "right"),
+    ("Reviewer|Feedback|Strengths|Improvements|Thinker|Visionary|Strategist|No summary provided|submit", "left"),
+])
+async def test_review_routes_each_phase_with_the_task_then_what_that_request_carries(monkeypatch, pattern, revision):
+    routed = await run_review(monkeypatch, pattern, review_reply)
+
+    feedback = "quokka-note\nstrong-point\nquokka-change"
+    assert routed == review_routes(("left", "left", "left", revision), (feedback, feedback))
+
+
+@needs_router_models
+@pytest.mark.parametrize(("broken", "pattern", "draft", "feedback"), [
+    ("writer", "did not submit|quokka-draft", "", ("Clear.", "Clear.")),
+    ("reviewer", "Error during|quokka-diag|did not submit", "own-draft-key", ("Clear.",)),
+])
+async def test_review_routes_on_nothing_this_tool_wrote_when_a_writer_or_reviewer_did_not_submit(
+    monkeypatch, broken, pattern, draft, feedback,
+):
+    def respond(body):
+        prompt = next(message["content"] for message in body["messages"] if message["role"] == "user")
+        under_review = prompt.startswith("Review the following draft") and "own-draft-key" in prompt
+        if broken == "reviewer" and under_review and body["model"] == "plain":
+            raise RuntimeError("quokka-diag")
+        return review_reply(body, review={"key_feedback": "Clear."}, submits=broken != "writer")
+
+    routed = await run_review(monkeypatch, pattern, respond)
+
+    assert routed == review_routes(("left",) * 4, feedback, draft)
+
+
+@needs_router_models
+@pytest.mark.parametrize(("pattern", "targets"), [
+    ("^Write the draft\nbrief-note$", ["right"] * 4),
+    ("peer-draft-plain$", ["left", "right", "left", "left"]),
+    ("own-draft-key$", ["left", "left", "left", "right"]),
+    ("^quokka-note\nstrong-point\nquokka-change$", ["left", "left", "left", "right"]),
+])
+async def test_review_routes_match_the_task_and_each_carried_output_as_separate_messages(monkeypatch, pattern, targets):
+    routed = await run_review(monkeypatch, pattern, review_reply)
+
+    feedback = "quokka-note\nstrong-point\nquokka-change"
+    assert routed == review_routes(targets, (feedback, feedback))
+
+
+MAGI_TASK = {"role": "user", "content": "Choose\nA\nB"}
+MAGI_PARSED = json.dumps({"vote": "A", "reasoning": "analysis"})
+
+
+def magi_reply(body, replies):
+    if body["metadata"]["task"] == "magi_arbitrator":
+        return {"choices": [{"message": {"content": "Summary"}}]}
+    [role] = [name for name in replies if f"You are {name}," in body["system"]]
+    return {"choices": [{"message": {"content": replies[role]}}]}
+
+
+async def run_magi(monkeypatch, pattern, respond, **kwargs):
+    router, config = router_model("router", {"pattern": pattern, "model_id": "right"}, "left")
+    routed = router_resolves(monkeypatch)
+    results = []
+    await run_entry(
+        monkeypatch, "magi_decision_support", respond, valves={"DEFAULT_MODEL": "router", **kwargs.pop("valves", {})},
+        skill_context="", settings={"router.models": [config]}, extra_models={"router": router, **PLAIN_MODELS},
+        results=results, **kwargs,
+    )
+    return routed, results
+
+
+@needs_router_models
+@pytest.mark.parametrize(("pattern", "role_targets", "arbitrator"), [
+    ("quokka", ["left"] * 3, "right"),
+    ("^Choose\nA\nB$", ["right"] * 3, "right"),
+    ("reasoning|benefits|risks|vote|sources|error|MELCHIOR|BALTHASAR|CASPER|MAGI", ["left"] * 3, "left"),
+])
+async def test_magi_routes_each_role_on_the_task_and_the_arbitrator_on_the_parsed_role_replies(
+    monkeypatch, pattern, role_targets, arbitrator,
+):
+    replies = {
+        "MELCHIOR": json.dumps({
+            "vote": "A", "reasoning": "quokka analysis", "benefits": ["gain", 7, ["nested-quokka"]], "risks": "not-a-list",
+            "sources": [{"title": "quokka-source"}], "error": "quokka-error",
+        }),
+        "BALTHASAR": "quokka-prose",
+        "CASPER": MAGI_PARSED,
+    }
+    routed, _ = await run_magi(monkeypatch, pattern, lambda body: magi_reply(body, replies))
+
+    assert routed == [
+        *[([MAGI_TASK], target) for target in role_targets],
+        ([MAGI_TASK, {"role": "assistant", "content": "quokka analysis\ngain"}, {"role": "assistant", "content": "analysis"}], arbitrator),
+    ]
+
+
+@needs_router_models
+@pytest.mark.parametrize(("casper", "pattern"), [
+    ("quokka-prose", "quokka-prose"),
+    ("diagnostic", "maximum iterations|MAGI agent"),
+])
+async def test_magi_arbitrator_ignores_a_role_reply_that_is_not_a_json_object(monkeypatch, casper, pattern):
+    calls = itertools.count()
+    replies = {"MELCHIOR": MAGI_PARSED, "BALTHASAR": MAGI_PARSED}
+
+    def respond(body):
+        if "You are CASPER," in body["system"]:
+            if casper == "quokka-prose":
+                return {"choices": [{"message": {"content": casper}}]}
+            return tool_call("ping") if next(calls) == 0 else {"choices": []}
+        return magi_reply(body, replies)
+
+    routed, results = await run_magi(monkeypatch, pattern, respond, valves={"MAX_ITERATIONS": 1}, regular_tools=loop_tools)
+
+    analysis = {"role": "assistant", "content": "analysis"}
+    assert routed == [([MAGI_TASK], "left")] * 3 + [([MAGI_TASK, analysis, analysis], "left")]
+    assert set(json.loads(results[0])["agents"]) == {"MELCHIOR", "BALTHASAR", "CASPER"}
+
+
+@needs_router_models
+async def test_magi_still_decides_when_a_parsed_role_reply_nests_its_benefits_too_deeply_to_walk(monkeypatch):
+    nested = "quokka"
+    for _ in range(700):
+        nested = [nested]
+    replies = {role: MAGI_PARSED for role in ("MELCHIOR", "BALTHASAR", "CASPER")}
+    replies["MELCHIOR"] = json.dumps({"vote": "A", "reasoning": "analysis", "benefits": nested})
+    routed, results = await run_magi(monkeypatch, "quokka", lambda body: magi_reply(body, replies))
+
+    assert json.loads(results[0])["decision"] == "A"
+    analysis = {"role": "assistant", "content": "analysis"}
+    assert routed[-1] == ([MAGI_TASK, analysis, analysis, analysis], "left")
+
+
+@needs_router_models
+@pytest.mark.parametrize("role", ["admin", "user"])
+async def test_sub_agent_summary_routes_on_the_compacted_history_once_even_to_a_target_the_user_cannot_open(monkeypatch, role):
+    from open_webui.utils import router_models
+
+    router, config = router_model("router", {"pattern": "Task", "model_id": "left"}, "right")
+    resolve = AsyncMock(wraps=router_models.resolve_router_model)
+    monkeypatch.setattr(router_models, "resolve_router_model", resolve)
+    rounds = itertools.count()
+    summaries = itertools.count()
+
+    async def noisy():
+        return "substantial tool output\n" * 1600
+
+    def respond(body):
+        if body["metadata"]["task"] == "sub_agent_summary":
+            if next(summaries) == 0:
+                return tool_call("noisy")
+            return {"choices": [{"message": {"content": "A compact summary"}}]}
+        iteration = next(rounds)
+        if iteration < 4:
+            response = tool_call("noisy")
+            response["choices"][0]["message"]["tool_calls"][0]["id"] = f"noisy-{iteration}"
+            response["choices"][0]["message"]["reasoning_content"] = "thought"
+            return response
+        return {"choices": [{"message": {"content": "done"}}]}
+
+    results = []
+    sent, _, _ = await run_entry(
+        monkeypatch, "sub_agent", respond, role=role, results=results,
+        regular_tools=lambda: {"noisy": {"spec": {"name": "noisy"}, "callable": noisy}},
+        valves={"ENABLE_CONTEXT_COMPACTION": True, "CONTEXT_COMPACTION_TOKEN_THRESHOLD": 1000,
+                "COMPACTION_SUMMARY_MODEL": "router"},
+        settings={"router.models": [config]}, extra_models={"router": router, **PLAIN_MODELS, "child": child_of("llama.cpp")},
+    )
+    summary_calls = [body for body in sent if body["metadata"]["task"] == "sub_agent_summary"]
+    assert "failed" not in results[0]
+    assert len(summary_calls) >= 2
+    assert {(body["model"], body["model_id"]) for body in summary_calls} == {("left", "left")}
+    routed = resolve.await_args.args[1]["messages"]
+    assert sub_agent.without_replayed_reasoning(routed) == summary_calls[0]["messages"]
+    assert "reasoning_content" in next(message for message in routed if message.get("tool_calls"))
+    resolve.assert_awaited_once()
+
+
+@needs_router_models
+async def test_sub_agent_summary_routes_on_the_messages_its_first_request_sends(monkeypatch):
+    from open_webui.utils import router_models
+
+    router, config = router_model("router", {"pattern": "COMPACTION SUMMARY", "model_id": "right"}, "left")
+    resolve = AsyncMock(wraps=router_models.resolve_router_model)
+    monkeypatch.setattr(router_models, "resolve_router_model", resolve)
+    sent, _, _ = await run_entry(
+        monkeypatch, "sub_agent", lookup_rounds_then_answer(4), regular_tools=big_lookup_tools,
+        valves={**COMPACTION_VALVES, "COMPACTION_SUMMARY_MODEL": "router"},
+        settings={"router.models": [config]}, extra_models={"router": router, **PLAIN_MODELS},
+    )
+
+    summaries = [body for body in sent if body["metadata"].get("task") == "sub_agent_summary"]
+    assert summaries and {body["model"] for body in summaries} == {"right"}
+    resolve.assert_awaited_once()
+
+
+@needs_router_models
+@pytest.mark.parametrize(("route", "error"), [
+    (None, "No route matched this request."),
+    ("missing-model", "Model not found"),
+])
+async def test_parallel_sub_agents_keep_other_results_when_one_route_fails(monkeypatch, route, error):
+    routes = [{"pattern": "Good task", "model_id": "plain"}]
+    if route:
+        routes.append({"pattern": "Bad task", "model_id": route})
+    router, config = router_model("router", *routes)
+    tasks = [
+        {"description": label, "prompt": prompt}
+        for label, prompt in (("first", "Good task"), ("second", "Bad task"), ("third", "Good task"))
+    ]
+    results = []
+    sent, _, _ = await run_entry(
+        monkeypatch, "parallel_sub_agents", answer, role="user", valves={"DEFAULT_MODEL": "router"},
+        entry_kwargs={"tasks": tasks}, results=results, settings={"router.models": [config]},
+        extra_models={"router": router, "left": PLAIN_MODELS["left"],
+                      "plain": {**PLAIN_MODELS["plain"], "owner_id": "loop-user"}},
+    )
+    batch = json.loads(results[0])
+    assert "results" in batch, batch
+    first, failed, third = batch["results"]
+    assert [item["description"] for item in (first, failed, third)] == ["first", "second", "third"]
+    assert "result" in first and "result" in third and error in failed["error"]
+    assert [body["model"] for body in sent] == ["plain", "plain"]
+
+
+def upstream_error(*_):
+    from starlette.responses import PlainTextResponse
+
+    return PlainTextResponse("upstream exploded", status_code=500)
+
+
+def collect_statuses(statuses):
+    async def emit(event):
+        if event["type"] == "status":
+            statuses.append(event["data"])
+
+    return emit
+
+
+def failure_lines(statuses):
+    return [status["description"] for status in statuses if "] Failed: " in status["description"]]
+
+
+@needs_router_models
+@pytest.mark.parametrize("failure", ["setup", "runtime"])
+async def test_magi_abstains_for_one_failed_router_role_without_losing_other_votes(monkeypatch, failure):
+    from open_webui.utils import router_models
+
+    router, config = router_model("router", "plain", "missing-model" if failure == "setup" else "left", strategy="random")
+    order = iter((0, 1, 0, 0))
+    monkeypatch.setattr(router_models, "random", SimpleNamespace(choice=lambda routes: routes[next(order)]))
+    results, statuses = [], []
+
+    def respond(body):
+        return upstream_error() if failure == "runtime" and body["model"] == "left" else answer(body)
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "magi_decision_support", respond, role="user" if failure == "setup" else "admin",
+        valves={"DEFAULT_MODEL": "router"},
+        results=results, settings={"router.models": [config]}, event_emitter=collect_statuses(statuses),
+        extra_models={"router": router, "left": PLAIN_MODELS["left"],
+                      "plain": {**PLAIN_MODELS["plain"], "owner_id": "loop-user"}},
+    )
+    result = json.loads(results[0])
+    assert "agents" in result, result
+    assert set(result["agents"]) == {"MELCHIOR", "BALTHASAR", "CASPER"}
+    failed = result["agents"]["BALTHASAR"]
+    cause = {"setup": "Model not found", "runtime": "API error (status 500, PlainTextResponse): upstream exploded"}[failure]
+    assert set(failed) == {"vote", "error", "benefits", "risks", "sources"} and failed["vote"] == "abstain"
+    assert cause in failed["error"]
+    assert [agent["vote"] for role, agent in result["agents"].items() if role != "BALTHASAR"] == ["A", "A"]
+    assert result["vote_tally"] == {"A": 2, "B": 0, "abstain": 1}
+    assert failure_lines(statuses) == [f"[BALTHASAR] Failed: {failed['error']}"]
+    assert statuses[-1] == {"status": "complete", "description": "MAGI Complete: A (BALTHASAR failed)", "done": True}
+    assert collections.Counter(body["model"] for body in sent) == collections.Counter(
+        {"plain": 3, **({"left": 1} if failure == "runtime" else {})}
+    )
+
+
+@pytest.mark.parametrize("failure", ["response", "exception"])
+async def test_magi_returns_an_error_instead_of_a_decision_when_every_role_fails(monkeypatch, failure):
+    results, statuses = [], []
+
+    def respond(body):
+        if failure == "exception":
+            raise RuntimeError("upstream exploded")
+        return upstream_error()
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "magi_decision_support", respond, event_emitter=collect_statuses(statuses), results=results,
+        skill_context="",
+    )
+    result = json.loads(results[0])
+    errors = {role: agent["error"] for role, agent in result["agents"].items()}
+    assert set(result) == {"error", "agents", "action"} and result["error"] == "All MAGI roles failed."
+    assert set(errors) == {"MELCHIOR", "BALTHASAR", "CASPER"}
+    [cause] = set(errors.values())
+    assert "upstream exploded" in cause
+    assert all(agent == {"vote": "abstain", "error": cause, "benefits": [], "risks": [], "sources": []} for agent in result["agents"].values())
+    assert failure_lines(statuses) == [f"[{role}] Failed: {cause}" for role in errors]
+    assert statuses[-1] == {"status": "error", "description": f"MAGI Failed: all 3 roles failed ({cause})", "done": True}
+    assert not any("MAGI Complete" in status["description"] for status in statuses)
+    assert all(body["metadata"].get("task") != "magi_arbitrator" for body in sent)
+
+
+@needs_router_models
+async def test_council_labels_a_member_whose_model_request_failed_and_keeps_the_other_votes(monkeypatch):
+    router, config = router_model("router", "left")
+    results, statuses = [], []
+
+    def respond(body):
+        return upstream_error() if body["model"] == "left" else answer(body)
+
+    _, _, _ = await run_entry(
+        monkeypatch, "multi_model_council", respond, entry_kwargs={"models": "router,plain"},
+        settings={"router.models": [config]}, extra_models={"router": router, **PLAIN_MODELS},
+        event_emitter=collect_statuses(statuses), results=results, skill_context="",
+    )
+    result = json.loads(results[0])
+    cause = "API error (status 500, PlainTextResponse): upstream exploded"
+    assert result["members"]["router"] == {
+        "vote": "abstain", "reasoning": f"Execution failed: {cause}", "error": cause,
+        "benefits": [], "risks": [], "sources": [],
+    }
+    assert result["members"]["plain"]["vote"] == "A" and "error" not in result["members"]["plain"]
+    assert (result["decision"], result["vote_tally"]) == ("A", {"A": 1, "B": 0, "abstain": 1})
+    assert failure_lines(statuses) == [f"[router] Failed: {cause}"]
+    assert statuses[-1] == {"status": "complete", "description": "Council Complete: A (router failed)", "done": True}
+
+
+async def test_council_returns_an_error_instead_of_a_decision_when_every_member_fails(monkeypatch):
+    results, statuses = [], []
+
+    sent, _, _ = await run_entry(
+        monkeypatch, "multi_model_council", upstream_error, entry_kwargs={"models": "parent,child"},
+        event_emitter=collect_statuses(statuses), results=results, skill_context="",
+    )
+    result = json.loads(results[0])
+    cause = "API error (status 500, PlainTextResponse): upstream exploded"
+    assert set(result) == {"error", "members", "action"} and result["error"] == "All council members failed."
+    assert result["members"] == {
+        model: {"vote": "abstain", "reasoning": f"Execution failed: {cause}", "error": cause,
+                "benefits": [], "risks": [], "sources": []}
+        for model in ("parent", "child")
+    }
+    assert failure_lines(statuses) == [f"[{model}] Failed: {cause}" for model in ("parent", "child")]
+    assert statuses[-1] == {"status": "error", "description": f"Council Failed: all 2 members failed ({cause})", "done": True}
+    assert not any("Council Complete" in status["description"] for status in statuses)
+
+
+@pytest.mark.parametrize("drafts", [0, 1])
+async def test_llm_review_reports_failure_only_when_no_agent_submits_an_initial_draft(monkeypatch, drafts):
+    results, statuses = [], []
+    compose_rounds = itertools.count()
+
+    def respond(body):
+        if "submit_draft" in body["tools"] and next(compose_rounds) < drafts:
+            return answer(body)
+        return {"choices": [{"message": {"content": "No draft here."}}]}
+
+    await run_entry(
+        monkeypatch, "llm_review", respond, event_emitter=collect_statuses(statuses), results=results, skill_context="",
+    )
+    result = json.loads(results[0])
+    assert ("error" in result) is (drafts == 0)
+    assert result["revisions_complete"] is False
+    assert sorted(draft["last_successful_round"] for draft in result["final_drafts"].values()) == [-1] * (3 - drafts) + [0] * drafts
+    assert statuses[-1] == {
+        "description": "LLM Review Failed: no agent submitted an initial draft" if drafts == 0 else "LLM Review Complete", "done": True,
+    }
+    if drafts == 0:
+        assert result["error"] == "No agent submitted an initial draft."
+        assert all("did not submit" in draft["draft"] for draft in result["final_drafts"].values())
+
+
+@needs_router_models
+@pytest.mark.parametrize("entry", ENTRIES)
+async def test_no_agent_refuses_a_routed_target_the_user_cannot_open(monkeypatch, entry):
+    router, router_config = router_model("router", "left")
+    valves, entry_kwargs = configured_with(entry, "router", *(["plain"] if entry == "multi_model_council" else []))
+    results = []
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, role="user", valves=valves, entry_kwargs=entry_kwargs,
+        settings={"router.models": [router_config]}, extra_models={"router": router, **PLAIN_MODELS},
+        results=results, skill_context="",
+    )
+
+    assert "Model not found" not in results[0]
+    assert "left" in {body["model"] for body in sent}
+    if entry == "magi_decision_support":
+        decided = json.loads(results[0])
+        assert decided["decision"] == "A" and decided["vote_tally"] == {"A": 3, "B": 0, "abstain": 0}
+        assert any(body["metadata"].get("task") == "magi_arbitrator" for body in sent)
+    elif entry == "parallel_sub_agents":
+        [done] = json.loads(results[0])["results"]
+        assert done["description"] == "Task" and "result" in done and "error" not in done
+    elif entry == "multi_model_council":
+        assert json.loads(results[0])["members"]["router"]["vote"] == "A"
+    elif entry == "llm_review":
+        assert json.loads(results[0])["final_drafts"]["router"]["last_phase_outcome"] != "failed"
+
+
+@needs_tether_models
+@pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
+@pytest.mark.parametrize("offline", [False, True])
+async def test_shared_models_run_without_listing_tether_connections(monkeypatch, entry, offline):
+    from open_webui.routers import openai as core_openai
+    from open_webui.utils import models as core_models
+
+    list_tether_models = core_openai.get_tether_models
+    await list_tether_models.cache.clear()
+    list_models = AsyncMock(wraps=list_tether_models)
+    list_connections = AsyncMock(return_value=[], side_effect=RuntimeError("Tether unavailable") if offline else None)
+    monkeypatch.setattr(core_openai, "get_tether_models", list_models)
+    monkeypatch.setattr(core_openai, "get_tether_connections", list_connections)
+    monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
+        side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
+    ))
+    valves, entry_kwargs = configured_with(entry, "left", "plain")
+    try:
+        results = []
+        sent, _, _ = await run_entry(
+            monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
+            extra_models=PLAIN_MODELS, results=results,
+        )
+        assert {"left", "plain"} <= {body["model"] for body in sent}, results
+        list_models.assert_not_awaited()
+        list_connections.assert_not_awaited()
+    finally:
+        await list_tether_models.cache.clear()
+
+
+@needs_tether_models
+@pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
+async def test_unknown_model_error_still_lists_other_tether_models(monkeypatch, entry):
+    from open_webui.routers import openai as core_openai
+    from open_webui.utils import models as core_models
+
+    monkeypatch.setattr(core_openai, "get_tether_models", AsyncMock(return_value={"tether-model": {"id": "tether-model"}}))
+    monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
+        side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
+    ))
+    valves, entry_kwargs = configured_with(entry, "missing", "plain")
+    results = []
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
+        extra_models=PLAIN_MODELS, results=results,
+    )
+
+    [result] = results
+    error = json.loads(result)
+    assert error["error"] == "Unknown model IDs."
+    assert error["unknown_models"] == ["missing"]
+    assert {"plain", "tether-model"} <= set(error["available_models"])
+    assert not sent
+
+
+@needs_tether_models
+@pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
+async def test_a_model_only_the_users_tether_lists_runs_council_and_review_with_its_model_info(monkeypatch, entry):
+    from open_webui.routers import openai as core_openai
+    from open_webui.utils import models as core_models
+
+    tether_model = {"id": "tether-model", "owned_by": "openai", "info": {"meta": {"builtinTools": {"time": False}}}}
+    monkeypatch.setattr(core_openai, "get_tether_models", AsyncMock(return_value={"tether-model": tether_model}))
+    monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
+        side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
+    ))
+    valves, entry_kwargs = configured_with(entry, "tether-model", "plain")
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
+        extra_models=PLAIN_MODELS, skill_context="",
+    )
+
+    assert any("get_current_timestamp" in body["tools"] for body in sent if body["model"] == "plain")
+    assert all("get_current_timestamp" not in body["tools"] for body in sent if body["model"] == "tether-model")
+    assert any(body["model"] == "tether-model" for body in sent)
+
+
+@needs_tether_models
+@pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
+async def test_a_tether_model_never_stands_in_for_a_shared_model_the_user_may_not_open(monkeypatch, entry):
+    from open_webui.routers import openai as core_openai
+    from open_webui.utils import models as core_models
+
+    private = {"id": "m", "owned_by": "openai", "info": {"meta": {}}}
+    own = {"id": "plain", "owned_by": "openai", "info": {"id": "plain-row", "user_id": "loop-user", "meta": {}}}
+    chat = {"id": "parent", "owned_by": "arena", "info": {
+        "id": "parent-row", "user_id": "loop-user", "meta": {"model_ids": ["child"]},
+    }}
+    monkeypatch.setattr(core_openai, "get_tether_models", AsyncMock(return_value={"m": {**private, "owner_id": "u1"}}))
+    monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
+        side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
+    ))
+    valves, entry_kwargs = configured_with(entry, "m", "plain")
+    results = []
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, role="user", core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
+        extra_models={"m": private, "plain": own, "parent": chat}, results=results, skill_context="",
+    )
+
+    error = json.loads(results[0])
+    assert error["error"] == "Unknown model IDs." and "m" in error["unknown_models"]
+    assert sent == []
 
 
 @needs_create_tool
@@ -3149,12 +4608,17 @@ async def test_parallel_tools_never_run_builtins_core_withheld_from_the_chat(mon
 
 
 @pytest.mark.parametrize("picked_time, task_time", [(True, False), (False, True)])
-async def test_parallel_tools_run_the_builtins_core_gave_an_arena_chat(monkeypatch, picked_time, task_time):
+@pytest.mark.parametrize("chat", [pytest.param("arena", marks=needs_arena_models), pytest.param("router", marks=needs_router_models)])
+async def test_parallel_tools_run_the_builtins_core_gave_the_chat(monkeypatch, chat, picked_time, task_time):
     keep_core_config(monkeypatch, {"task.model.external": "task"})
     arena = {"id": "arena", "owned_by": "arena", "info": {"meta": {"model_ids": ["picked"]}}}
+    router, router_config = router_model("router", "picked")
+    if chat == "router":
+        keep_core_config(monkeypatch, {"router.models": [router_config]})
+    first = {"arena": arena, "router": router}[chat]
     picked = {"id": "picked", "owned_by": "openai", "info": {"meta": {"builtinTools": {"time": picked_time}}}}
     task = {"id": "task", "owned_by": "openai", "info": {"meta": {"builtinTools": {"time": task_time}}}}
-    metadata = await core_chat_tools(monkeypatch, parallel_request(arena, picked, task), make_user("admin"), arena)
+    metadata = await core_chat_tools(monkeypatch, parallel_request(first, picked, task), make_user("admin"), first)
     # Nothing a tool receives names the model Core picked.
     assert parallel_tools_model(metadata) == "task" and "selected_model_id" not in metadata
     assert ("get_current_timestamp" in metadata["tools"]) is picked_time
@@ -3164,11 +4628,9 @@ async def test_parallel_tools_run_the_builtins_core_gave_an_arena_chat(monkeypat
     assert ("'get_current_timestamp' not found" not in str(result)) is picked_time
 
 
-async def test_parallel_tools_run_the_chats_tool_where_a_withheld_terminal_tool_shares_its_name(monkeypatch):
-    from open_webui.utils import middleware, terminals
-    from open_webui.utils import tools as core_tools
-
-    keep_core_config(monkeypatch, {"terminal_server.connections": [{"id": "term", "url": "https://terminal.invalid"}]})
+@pytest.mark.parametrize("chat", [pytest.param("arena", marks=needs_arena_models), pytest.param("router", marks=needs_router_models)])
+async def test_parallel_tools_run_the_chats_tool_where_a_withheld_terminal_tool_shares_its_name(monkeypatch, chat):
+    keep_core_config(monkeypatch, {CONNECTIONS_SETTING: [{"id": "term", "url": "https://terminal.invalid"}]})
     terminal_commands = []
 
     async def get_terminal_tools(*args, **kwargs):
@@ -3177,21 +4639,22 @@ async def test_parallel_tools_run_the_chats_tool_where_a_withheld_terminal_tool_
             return "terminal:" + command
 
         return {"run_command": {
-            "type": "terminal", "tool_id": "terminal:term", "callable": run_command,
+            "type": "terminal", "tool_id": f"{ID_PREFIX}term", "callable": run_command,
             "spec": {"name": "run_command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
         }}
 
-    monkeypatch.setattr(core_tools, "get_terminal_tools", get_terminal_tools, raising=False)
-    monkeypatch.setattr(middleware, "get_terminal_tools", get_terminal_tools, raising=False)
-    # Core lists the terminal's skills from the server before loading tools.
-    monkeypatch.setattr(terminals, "get_terminal_json", AsyncMock(return_value=None), raising=False)
-    monkeypatch.setattr(terminals, "get_terminal_request_info", AsyncMock(return_value=None), raising=False)
+    # Core lists the machine's skills from the server before loading tools.
+    patch_core_machines(monkeypatch, tools=get_terminal_tools, json=AsyncMock(return_value=None))
     arena = {"id": "arena", "owned_by": "arena", "info": {"meta": {"model_ids": ["picked"]}}}
+    router, router_config = router_model("router", "picked")
+    if chat == "router":
+        keep_core_config(monkeypatch, {"router.models": [router_config]})
+    first = {"arena": arena, "router": router}[chat]
     picked = {"id": "picked", "owned_by": "openai", "info": {"meta": {"capabilities": {"terminal": False}}}}
     metadata = await core_chat_tools(
-        monkeypatch, parallel_request(arena, picked), make_user("admin"), arena,
+        monkeypatch, parallel_request(first, picked), make_user("admin"), first,
         workspace={"workspace": workspace_tool("run_command", "workspace:")},
-        terminal_id="term", form={"terminal_id": "term"},
+        **{ID_KEY: "term"}, form={ID_KEY: "term"},
     )
     assert metadata["tools"]["run_command"]["tool_id"] == "workspace"
 
@@ -3214,6 +4677,43 @@ async def test_parallel_tools_keep_the_names_core_gave_colliding_tools(monkeypat
 
     assert second == "second:pwd"
     assert "'run_command' not found" in excluded
+
+
+@pytest.mark.parametrize(
+    ("saved", "passed", "excluded"),
+    [
+        ("terminal:term", "machine:term", True),
+        ("machine:term", "terminal:term", True),
+        ("machine:term", "machine:term", True),
+        ("terminal:other", "machine:term", False),
+    ],
+)
+async def test_parallel_tools_exclude_a_machines_tools_saved_under_either_id_prefix(monkeypatch, saved, passed, excluded):
+    keep_core_config(monkeypatch, {CONNECTIONS_SETTING: [{"id": "term", "url": "https://terminal.invalid"}]})
+    terminal_commands = []
+
+    async def get_terminal_tools(*args, **kwargs):
+        async def run_command(command: str = ""):
+            terminal_commands.append(command)
+            return "terminal:" + command
+
+        return {"run_command": {
+            "type": "terminal", "tool_id": passed, "callable": run_command,
+            "spec": {"name": "run_command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
+        }}
+
+    patch_core_machines(monkeypatch, tools=get_terminal_tools, json=AsyncMock(return_value=None))
+    chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
+    metadata = await core_chat_tools(
+        monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model,
+        valves={"EXCLUDED_TOOL_IDS": saved}, **{ID_KEY: "term"}, form={ID_KEY: "term"},
+    )
+    assert metadata["tools"]["run_command"]["tool_id"] == passed
+
+    [result] = await call_parallel(metadata, ("run_command", {"command": "pwd"}))
+
+    assert ("'run_command' not found" in result) is excluded
+    assert terminal_commands == ([] if excluded else ["pwd"])
 
 
 async def test_parallel_tools_available_ids_only_narrow_the_chats_tools(monkeypatch):
@@ -3245,8 +4745,7 @@ async def test_parallel_tools_exclude_an_mcp_server_core_connected(monkeypatch, 
         monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model,
         tool_ids=[f"server:mcp:{server_id}"], valves={"EXCLUDED_TOOL_IDS": f"server:mcp:{server_id}"},
     )
-    name = f"{server_id}_fetch_page"
-    assert name in metadata["tools"]
+    name = next(tool for tool in metadata["tools"] if tool.endswith("fetch_page"))
 
     [result] = await call_parallel(metadata, (name, {"path": "guide"}))
 
@@ -3357,7 +4856,7 @@ async def test_a_childs_model_changes_stay_in_its_own_loop(monkeypatch, entry):
 
     assert seen and all(model == child_before for model in seen)
     assert child == child_before
-    assert parent_metadata == parent_before
+    assert_parent_metadata_unchanged(parent_metadata, parent_before)
 
 
 @pytest.mark.parametrize("valves", [None, {"STATUS_TRUNCATE_CHARS": 0}])

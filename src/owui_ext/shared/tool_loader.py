@@ -39,7 +39,7 @@ imports at top level" rule for shared deps.
 """
 
 from owui_ext.shared.async_utils import maybe_await
-from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, VALVE_TO_CATEGORY
+from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, NESTED_EXCLUDED_BUILTIN_IDS, VALVE_TO_CATEGORY
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients, resolve_mcp_tools
 from owui_ext.shared.model_features import (
     model_has_file_knowledge,
@@ -55,6 +55,18 @@ from owui_ext.shared.tool_servers import (
     resolve_direct_tool_servers_from_request_and_metadata,
     resolve_terminal_id_from_request_and_metadata,
 )
+
+
+def core_finds_machine_connection() -> bool:
+    """Whether Core's machine tools find the chat's machine themselves, as 0.13.4+ does for a shared chat's owner pick."""
+    try:
+        from open_webui.utils.machines import find_machine_connection  # noqa: F401
+    except ImportError:
+        try:
+            from open_webui.utils.terminals import find_terminal_connection  # noqa: F401
+        except ImportError:
+            return False
+    return True
 
 
 async def build_tools_dict(
@@ -88,6 +100,7 @@ async def build_tools_dict(
     model conversation: it loads Core's terminal instructions once and
     omits ``play_animation``, which Core withholds from internal requests.
     """
+    import hashlib
     import inspect
     import json
     import logging
@@ -104,10 +117,15 @@ async def build_tools_dict(
     except ImportError:
         core_get_attached_knowledge = None
 
-    try:
-        from open_webui.utils.tools import get_terminal_tools
-    except Exception:
-        get_terminal_tools = None
+    from open_webui.utils import tools as core_tools
+
+    get_terminal_tools = getattr(core_tools, "get_terminal_tools", None)
+    if hasattr(core_tools, "get_machine_tools"):
+
+        async def get_machine_tools(*, terminal_id, **kwargs):
+            return await core_tools.get_machine_tools(machine_id=terminal_id, **kwargs)
+
+        get_terminal_tools = get_machine_tools
 
     metadata = metadata or {}
     extra_params = extra_params or {}
@@ -132,16 +150,17 @@ async def build_tools_dict(
         terminal_id = ""
 
     if terminal_id:
-        metadata["terminal_id"] = terminal_id
+        # Core 0.13.5 reads the chat's machine as machine_id; earlier Core as terminal_id.
+        metadata.update(machine_id=terminal_id, terminal_id=terminal_id)
         extra_metadata = extra_params.get("__metadata__")
         if isinstance(extra_metadata, dict):
-            extra_metadata["terminal_id"] = terminal_id
+            extra_metadata.update(machine_id=terminal_id, terminal_id=terminal_id)
         else:
             extra_params["__metadata__"] = metadata
             extra_metadata = metadata
 
     is_terminal_connection = True
-    if terminal_id and terminal_context_enabled:
+    if terminal_id and terminal_context_enabled and not core_finds_machine_connection():
         try:
             from open_webui.utils.tether import get_terminal_connections
         except ImportError:
@@ -185,9 +204,12 @@ async def build_tools_dict(
     extra_params.pop("__terminal_agents_md__", None)
     if include_terminal_agents_md and terminal_id and terminal_context_enabled:
         try:
-            from open_webui.utils.terminals import get_terminal_agents_md
+            from open_webui.utils.machines import get_machine_agents_md as get_terminal_agents_md
         except ImportError:
-            get_terminal_agents_md = None
+            try:
+                from open_webui.utils.terminals import get_terminal_agents_md
+            except ImportError:
+                get_terminal_agents_md = None
         if get_terminal_agents_md is not None:
             agents_md = await get_terminal_agents_md(request, user, metadata, extra_params)
             if agents_md:
@@ -379,11 +401,8 @@ async def build_tools_dict(
                 from open_webui.utils.chat_id import is_saved_chat_id
 
                 chat_id = metadata.get("chat_id")
-                chat = (
-                    await maybe_await(Chats.get_chat_by_id(chat_id))
-                    if is_saved_chat_id(chat_id)
-                    else None
-                )
+                read_chat = getattr(Chats, "get_chat_metadata_by_id", Chats.get_chat_by_id)
+                chat = await maybe_await(read_chat(chat_id)) if is_saved_chat_id(chat_id) else None
                 builtin_kwargs["is_note_chat"] = bool(
                     chat
                     and (chat.meta or {}).get("internal") is True
@@ -438,6 +457,8 @@ async def build_tools_dict(
             # Regular tools take priority over builtin tools with the same name.
             builtin_count = 0
             for name, tool_dict in all_builtin_tools.items():
+                if tool_dict.get("tool_id") in NESTED_EXCLUDED_BUILTIN_IDS:
+                    continue
                 if name in disabled_builtin_tools and not (
                     (name == "view_note" and keep_view_note_for_knowledge)
                     or (name == "view_file" and keep_view_file)
@@ -480,7 +501,10 @@ async def build_tools_dict(
 
         def is_selected_terminal_tool(tool):
             return isinstance(tool, dict) and bool(terminal_id) and (
-                (tool.get("type") == "terminal" and tool.get("tool_id") == f"terminal:{terminal_id}")
+                (
+                    tool.get("type") == "terminal"
+                    and tool.get("tool_id") in (f"machine:{terminal_id}", f"terminal:{terminal_id}")
+                )
                 or (
                     tool.get("direct")
                     and tool.get("server", {}).get("is_terminal") is True
@@ -507,5 +531,13 @@ async def build_tools_dict(
     except BaseException:
         await cleanup_mcp_clients(mcp_clients)
         raise
+
+    # Providers reject tool names over 64 characters; Core 0.13.5 shortens every one it offers.
+    for original in [name for name in tools_dict if len(name) > 64]:
+        tool = tools_dict.pop(original)
+        if tool.get("direct"):
+            tool = {**tool, "original_name": original}
+        name = f"{original[:55]}_{hashlib.sha256(original.encode()).hexdigest()[:8]}"
+        tools_dict[name] = {**tool, "spec": {**tool["spec"], "name": name}}
 
     return tools_dict, mcp_clients

@@ -142,7 +142,7 @@ _STABLE_MESSAGE_KEYS = {
     "sources",
     "reasoning_content",
 }
-_TOKEN_MESSAGE_KEYS = _STABLE_MESSAGE_KEYS | {"reasoning_details", "thinking"}
+_TOKEN_MESSAGE_KEYS = _STABLE_MESSAGE_KEYS | {"reasoning", "reasoning_details", "thinking"}
 
 def _is_empty_canonical_value(value: Any) -> bool:
     return value in (None, {}, [])
@@ -778,10 +778,14 @@ def usage_input_tokens(usage: Any) -> int | None:
 
 
 def response_usage(response: Any) -> dict[str, Any] | None:
+    """A completion's usage, with llama.cpp's timings folded in as Core 0.13.5's ``get_response_usage`` reads it."""
     if not isinstance(response, dict):
         return None
-    usage = response.get("usage")
-    return usage if isinstance(usage, dict) else None
+    usage = response.get("usage") or {}
+    timings = response.get("timings") or {}
+    if not isinstance(usage, dict) or not isinstance(timings, dict):
+        return None
+    return {**usage, **timings} or None
 
 
 # ---------------------------------------------------------------------------

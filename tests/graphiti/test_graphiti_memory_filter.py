@@ -1,5 +1,6 @@
 """Tests for graphiti/functions/filter/graphiti_memory.py extension."""
 
+import ast
 import asyncio
 import copy
 import importlib
@@ -122,6 +123,14 @@ needs_core_memory_in_the_prompt = pytest.mark.skipif(
     or not hasattr(importlib.import_module("open_webui.utils.memory"), "recall_memories"),
     reason="Open WebUI before 0.13.1 adds its memory to the system message",
 )
+delivers_memory_as_hidden_tool_result = pytest.mark.skipif(
+    not hasattr(importlib.import_module("open_webui.utils.middleware"), "hidden_tool_result"),
+    reason="Open WebUI before 0.13.1 has no hidden tool results",
+)
+numbers_citation_sources = pytest.mark.skipif(
+    not hasattr(importlib.import_module("open_webui.utils.middleware"), "get_citation_ids"),
+    reason="Open WebUI before 0.13.5 saves no citation numbers",
+)
 
 
 def filter_with_one_fact(memory_message_role: str | None = None):
@@ -203,7 +212,7 @@ async def saved_episode_body(
         {
             "model": "m",
             "messages": [
-                *({"role": m["role"], "content": m["content"]} for m in messages),
+                *({**m} for m in messages),
                 {"role": "assistant", "content": "Tea."},
             ],
         },
@@ -216,6 +225,15 @@ async def saved_episode_body(
     await asyncio.gather(*f._background_tasks)
     saved = f.graphiti.add_episode.await_args
     return saved and saved.kwargs["episode_body"]
+
+
+async def flushed_citations(f, messages: list[dict], **metadata) -> list[dict]:
+    """Data of the citation events outlet emits when run the way saved_episode_body runs it."""
+    emitter = AsyncMock()
+
+    await saved_episode_body(f, messages, emitter=emitter, **metadata)
+
+    return [call.args[0]["data"] for call in emitter.await_args_list if call.args[0]["type"] == "citation"]
 
 
 async def inlet_with_one_fact(memory_message_role: str | None = None) -> list[dict]:
@@ -326,6 +344,30 @@ class TestGraphitiMemoryInjectionPlacement:
             f"Assistant: Hello\n\n---\n\nU: {without_memory}"
         )
 
+    @delivers_memory_as_hidden_tool_result
+    @pytest.mark.parametrize(
+        "own_text", [QUESTION, f"{QUESTION}\n<memory_context>\nmy own notes\n</memory_context>"], ids=["plain", "own tags"]
+    )
+    @pytest.mark.asyncio
+    async def test_outlet_saves_the_turn_when_open_webui_memory_is_only_a_hidden_tool_result(self, own_text):
+        """Open WebUI 0.13.4+ gives a model with builtin tools its memory as a hidden tool result after the user message."""
+        from open_webui.utils.middleware import hidden_tool_result
+        from open_webui.utils.misc import convert_output_to_messages
+
+        f = filter_with_one_fact()
+        request = new_request()
+        sent = await run_inlet(f, own_text, chat_id="", request=request)
+        prompt = sent[2]["content"]
+        history = [
+            {"role": m["role"], "content": m["content"] or ""}
+            for m in convert_output_to_messages(hidden_tool_result("recall_memories", "OPEN_WEBUI_FACT"), raw=True)
+        ]
+
+        assert [m["role"] for m in history] == ["assistant", "tool"]
+        assert await saved_episode_body(f, [*sent, *history], request, base_user_prompt=prompt) == (
+            f"Assistant: Hello\n\n---\n\nU: {own_text}"
+        )
+
     @pytest.mark.asyncio
     async def test_outlet_ignores_memory_appended_in_another_request(self):
         """A block appended in one request never removes the same text from another request's user message."""
@@ -401,11 +443,19 @@ class TestGraphitiMemoryInjectionPlacement:
         from open_webui.utils import middleware
 
         source = inspect.getsource(middleware.process_chat_payload)
-        labels = source.index("strip_skill_mentions(")
+
+        def line_of(text: str) -> int:
+            return source[: source.index(text)].count("\n") + 1
+
         key = "base_user_prompt" if "metadata['base_user_prompt']" in source else "user_prompt"
-        record = source.index(f"metadata['{key}'] = get_last_user_message(form_data['messages'])")
-        rag = source.index("apply_source_context_to_messages(request, form_data['messages'], sources, prompt)")
-        assert labels < record < rag
+        rag = next(
+            node.lineno
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "apply_source_context_to_messages"
+        )
+        assert line_of("strip_skill_mentions(") < line_of(
+            f"metadata['{key}'] = get_last_user_message(form_data['messages'])"
+        ) < rag
 
     def test_open_webui_stores_the_resolved_tools_after_inlet_and_before_any_tool_runs(self):
         """inlet reads __metadata__["tools"], in the dict Open WebUI also gives to tools, as a sign that a tool calls it."""
@@ -589,3 +639,86 @@ class TestGraphitiMemoryInjectionPlacement:
         assert [m["role"] for m in messages] == ["user", "assistant", "user", "system"]
         assert messages[2]["content"] == QUESTION
         assert FACT in messages[3]["content"]
+
+
+class TestGraphitiMemoryCitations:
+    """Numbers of the memory citations outlet emits."""
+
+    @numbers_citation_sources
+    @pytest.mark.parametrize(
+        "earlier, numbered_this_turn, number",
+        [
+            ([], {}, 1),
+            (
+                [
+                    {"document": ["d1"], "metadata": [{"source": "s1"}], "citation_ids": [1]},
+                    {"document": ["d2"], "metadata": [{"source": "s2"}], "citation_ids": [2]},
+                ],
+                {},
+                3,
+            ),
+            (
+                [
+                    {"document": ["d1"], "metadata": [{"source": "s1"}]},
+                    {"document": ["d2"], "metadata": [{"source": "s2"}], "citation_ids": [2]},
+                ],
+                {},
+                3,
+            ),
+            ([], {"s3": 3}, 4),
+        ],
+        ids=["no earlier sources", "numbered", "numbered after an unnumbered one", "numbered this turn"],
+    )
+    @pytest.mark.asyncio
+    async def test_memory_citations_continue_the_numbers_open_webui_gave_the_chat(
+        self, earlier, numbered_this_turn, number
+    ):
+        """Open WebUI 0.13.5 shows a source by the number saved with it, which is also what the model cites it by."""
+        f = filter_with_one_fact()
+        await run_inlet(f)
+        messages = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello", "sources": earlier},
+            {"role": "user", "content": QUESTION},
+        ]
+        before = copy.deepcopy(messages)
+        numbers_before = dict(numbered_this_turn)
+
+        citations = await flushed_citations(f, messages, chat_id="c1", citation_source_ids=numbered_this_turn)
+
+        assert [citation["citation_ids"] for citation in citations] == [[number]]
+        assert messages == before
+        assert numbered_this_turn == {
+            **numbers_before,
+            **{source["metadata"][0]["source"]: index for index, source in enumerate(earlier, 1)},
+            "graphiti-memory": number,
+        }
+
+    @numbers_citation_sources
+    @pytest.mark.asyncio
+    async def test_malformed_chat_source_does_not_prevent_memory_citations_or_save(self):
+        f = filter_with_one_fact()
+        messages = await run_inlet(f)
+        messages[-1]["sources"] = [
+            {"document": ["doc"], "metadata": [None]},
+            {"document": ["valid doc"], "metadata": [{"source": "chat-source"}]},
+        ]
+        emitter = AsyncMock()
+
+        await saved_episode_body(f, messages, emitter=emitter, chat_id="c1")
+
+        assert [call.args[0]["data"]["citation_ids"] for call in emitter.await_args_list
+                if call.args[0]["type"] == "citation"] == [[2]]
+        f.graphiti.add_episode.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_memory_citations_are_emitted_as_before_where_open_webui_saves_no_numbers(self, monkeypatch):
+        import graphiti_memory
+
+        monkeypatch.setattr(graphiti_memory, "get_citation_ids", None)
+        f = filter_with_one_fact()
+        await run_inlet(f)
+
+        citations = await flushed_citations(f, [{"role": "user", "content": QUESTION}], chat_id="c1")
+
+        assert len(citations) == 1 and "citation_ids" not in citations[0]

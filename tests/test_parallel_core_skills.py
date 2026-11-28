@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from core_features import ID_KEY, ID_PREFIX, patch_core_machines
 from open_webui.tools import builtin
 
 import parallel_tools
@@ -68,10 +69,9 @@ async def run_skill(context, skill_id):
 @pytest.mark.parametrize("kind", ["workspace", "terminal"])
 async def test_parallel_reaches_real_core_workspace_and_terminal_skill(monkeypatch, skill_context, kind):
     from open_webui.models.skills import Skills
-    from open_webui.utils import terminals
 
     context = skill_context
-    skill_id = "workspace-skill" if kind == "workspace" else "terminal:terminal%20skill"
+    skill_id = "workspace-skill" if kind == "workspace" else f"{ID_PREFIX}terminal%20skill"
     workspace_lookup = AsyncMock(return_value=SimpleNamespace(
         id=skill_id, user_id=context.user["id"], is_active=True,
         name="Workspace skill", content="Workspace instructions",
@@ -80,9 +80,9 @@ async def test_parallel_reaches_real_core_workspace_and_terminal_skill(monkeypat
     ))
     terminal_lookup = AsyncMock(return_value={"name": "Terminal skill", "content": "Terminal instructions"})
     monkeypatch.setattr(Skills, "get_skill_by_id", workspace_lookup)
-    monkeypatch.setattr(terminals, "get_terminal_skill", terminal_lookup)
+    patch_core_machines(monkeypatch, skill=terminal_lookup)
     if kind == "terminal":
-        context.metadata["terminal_id"] = "terminal-1"
+        context.metadata[ID_KEY] = "terminal-1"
     context.metadata["tools"] = await parent_skill_tools(context, skill_id)
 
     result = await run_skill(context, skill_id)

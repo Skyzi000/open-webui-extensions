@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import anyio
 import pytest
+from core_features import patch_core_machines
 from mcp_sdk import patch_mcp_sdk
 
 from open_webui.models.config import Config
@@ -178,7 +179,7 @@ async def test_loader_cancellation_closes_acquired_mcp_clients(monkeypatch, mcp_
         await mcp_lifecycle.checkpoint("builtin")
         return {}
 
-    monkeypatch.setattr(core_tools, "get_terminal_tools", terminal)
+    patch_core_machines(monkeypatch, tools=terminal)
     monkeypatch.setattr(core_tools, "get_builtin_tools", builtin)
     monkeypatch.setattr(tool_loader, "resolve_mcp_tools", mcp_lifecycle.resolve)
 

@@ -1,7 +1,7 @@
 """
 title: Sub Agent
 author: skyzi000
-version: 0.6.14
+version: 0.6.15
 license: MIT
 required_open_webui_version: 0.9.6
 description: Run autonomous, tool-heavy tasks in a sub-agent and keep the main chat context clean.
@@ -38,7 +38,10 @@ from pydantic import BaseModel, Field
 from owui_ext.shared.agent_requests import (
     APPROVE_ONCE_PARAM,
     AgentRequests,
+    _is_forced_function_call,
     core_chat_completion,
+    core_final_answer_payload,
+    final_answer_form,
     follow_core_session,
     strip_tool_request_keys,
 )
@@ -49,6 +52,8 @@ from owui_ext.shared.inlet_filters import (
     isolate_request_state,
     isolate_tool_request,
     resolve_model_filter_pipeline,
+    route_router_model,
+    task_route_messages,
 )
 from owui_ext.shared.loop_compaction import (
     LoopUsageAnchor,
@@ -100,6 +105,7 @@ from owui_ext.shared.tool_execution import (
     normalize_terminal_tools_result,
     order_file_events,
     process_tool_result,
+    reply_citation_metadata,
     take_tool_calls,
     without_replayed_reasoning,
 )
@@ -290,6 +296,7 @@ class _LoopRunState:
         self.mode_error_logged = False
         self.anchor: LoopUsageAnchor | None = None
         self.summary_text: str | None = None
+        self.summary_target: str | None = None
         self.history_ref: str | None = None
         self.classification_cache: dict[str, Any] = {}
         self.truncate_cache: dict[str, str] = {}
@@ -305,14 +312,6 @@ def _is_forced_tool_choice(value: Any) -> bool:
         if choice_type in (None, "function", "tool"):
             return True
         return choice_type not in {"auto", "none"}
-    if isinstance(value, str):
-        return value not in {"auto", "none"}
-    return False
-
-
-def _is_forced_function_call(value: Any) -> bool:
-    if isinstance(value, dict):
-        return bool(value.get("name"))
     if isinstance(value, str):
         return value not in {"auto", "none"}
     return False
@@ -715,9 +714,11 @@ async def _request_loop_summary(
     )
 
 
-def _build_summary_body(
+async def _build_summary_body(
     run: _LoopRunState,
     *,
+    request: Request,
+    user_obj: Any,
     model_id: str,
     boundary: int,
 ) -> dict:
@@ -729,14 +730,23 @@ def _build_summary_body(
         )
     body = dict(snapshot)
     sent_model = snapshot.get("model") or model_id
-    body["model"] = run.compaction.summary_model.strip() or sent_model
-    summarized = list(snapshot_messages[:boundary])
-    if body["model"] != sent_model:
-        summarized = without_replayed_reasoning(summarized)
-    body["messages"] = [
-        *summarized,
+    summary_model = run.compaction.summary_model.strip()
+    summarized = [
+        *snapshot_messages[:boundary],
         {"role": "user", "content": resolve_summary_prompt()},
     ]
+    if summary_model and run.summary_target is None:
+        configured = request.app.state.MODELS.get(summary_model, {})
+        if configured.get("owned_by") == "router":
+            try:
+                run.summary_target, _ = await route_router_model(request, configured, user_obj, summarized)
+            except Exception as exc:
+                detail = getattr(exc, "detail", str(exc))
+                raise _SummaryFailure(f"Sub-agent compaction summary failed: {detail}") from exc
+    body["model"] = run.summary_target or summary_model or sent_model
+    if body["model"] != sent_model:
+        summarized = without_replayed_reasoning(summarized)
+    body["messages"] = summarized
     body["stream"] = False
     metadata = dict(snapshot.get("metadata") or {})
     metadata["model_id"] = body["model"]
@@ -803,7 +813,9 @@ async def _compact_loop_context(
             "Sub-agent compaction summary failed: folded assistant tool-call ids "
             "do not match the last sent payload prefix"
         )
-    summary_body = _build_summary_body(run, model_id=model_id, boundary=boundary)
+    summary_body = await _build_summary_body(
+        run, request=request, user_obj=user_obj, model_id=model_id, boundary=boundary
+    )
 
     if event_emitter:
         await event_emitter(
@@ -901,6 +913,7 @@ async def _send_loop_request(
     check_reader: bool,
     neutralize_tool_choice: bool,
     tools: Any = ...,
+    final_answer: bool = False,
 ) -> tuple[Optional[str], Any, dict, Optional[str]]:
     """The one provider-send path shared by the loop and final requests."""
     fingerprint: Optional[str] = None
@@ -913,8 +926,9 @@ async def _send_loop_request(
             stable_messages=current_messages,
         )
 
+    final_answer_payload = core_final_answer_payload() if final_answer else None
     messages = copy.deepcopy(current_messages)
-    if trailing_message is not None:
+    if trailing_message is not None and final_answer_payload is None:
         last = messages[-1] if messages else None
         last_role = last.get("role") if isinstance(last, dict) else None
         if merge_trailing_into_last_user and last_role == "user":
@@ -938,10 +952,12 @@ async def _send_loop_request(
             messages.append(copy.deepcopy(trailing_message))
     messages = _embed_envelope_for_send(run, messages)
     agent_requests.metadata.update(metadata)
-    form_data = await agent_requests.next_form(filter_pipeline, messages, tools=tools)
+    form_data = await agent_requests.next_form(filter_pipeline, messages, tools=tools, final_answer=final_answer)
     if tools is None:
         form_data = strip_tool_request_keys(form_data)
-    if neutralize_tool_choice:
+    if final_answer_payload is not None:
+        form_data = final_answer_form(final_answer_payload, form_data, trailing_message["content"])
+    if neutralize_tool_choice and final_answer_payload is None:
         _neutralize_forced_tool_choice(form_data)
 
     try:
@@ -1033,6 +1049,8 @@ async def run_sub_agent_loop(
             request,
             model_id,
             extra_params.get("__metadata__", {}).get("filter_ids", []),
+            user_obj,
+            messages,
         )
 
     custom_tools = await model_custom_tools(filter_pipeline)
@@ -1455,6 +1473,7 @@ async def run_sub_agent_loop(
         metadata=final_metadata,
         check_reader=False,
         neutralize_tool_choice=True,
+        final_answer=True,
     )
     error, response, _form_data, _fingerprint = await _send_loop_request(
         run, **final_request
@@ -1663,6 +1682,10 @@ class Tools:
             default=True,
             description="Enable image generation tools (generate_image, edit_image).",
         )
+        ENABLE_VIDEO_TOOLS: bool = Field(
+            default=True,
+            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+        )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
@@ -1679,6 +1702,10 @@ class Tools:
             default=True,
             description="Enable chat history tools (search_chats, view_chat).",
         )
+        ENABLE_USERS_TOOLS: bool = Field(
+            default=True,
+            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
+        )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=True,
             description="Enable memory tools (search_memories, add_memory, replace_memory_content).",
@@ -1694,7 +1721,7 @@ class Tools:
         ENABLE_TERMINAL_TOOLS: bool = Field(
             default=True,
             description=(
-                "Enable Open Terminal tools when terminal_id is available in chat metadata "
+                "Enable Open Terminal tools for the machine selected in the chat "
                 "(e.g., run_command, list_files, read_file, write_file, display_file)."
             ),
         )
@@ -1723,9 +1750,10 @@ class Tools:
         ENABLE_SUBAGENT_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable Core subagent tools (delegate_task, timer). Off by default because delegated "
+                "Enable Core subagent tools (delegate_task, timer, send_message). Off by default because delegated "
                 "sub-agents use the parent conversation's tools rather than this agent's restrictions, "
-                "and timer can schedule future work for the parent chat."
+                "timer can schedule future work for the parent chat, and send_message (Open WebUI 0.13.5+) "
+                "can post to the user's other chats and start replies there."
             ),
         )
         ENABLE_TASK_TOOLS: bool = Field(
@@ -1940,7 +1968,7 @@ RESPONSE REQUIREMENTS:
             "__event_emitter__": __event_emitter__,
             "__event_call__": follow_core_session(__event_call__, __metadata__),
             "__request__": __request__,
-            "__metadata__": isolate_chat_context(__metadata__),
+            "__metadata__": isolate_chat_context(reply_citation_metadata(__metadata__)),
             "__chat_id__": __chat_id__,
             "__message_id__": __message_id__,
             "__oauth_token__": __oauth_token__,
@@ -1962,12 +1990,22 @@ RESPONSE REQUIREMENTS:
                     }
                 )
 
-            filter_pipeline = await resolve_model_filter_pipeline(
-                self.valves.APPLY_INLET_FILTERS,
-                __request__,
-                model_id,
-                common_extra_params["__metadata__"].get("filter_ids", []),
-            )
+            try:
+                filter_pipeline = await resolve_model_filter_pipeline(
+                    self.valves.APPLY_INLET_FILTERS,
+                    __request__,
+                    model_id,
+                    common_extra_params["__metadata__"].get("filter_ids", []),
+                    user,
+                    task_route_messages(prompt),
+                )
+            except Exception as e:
+                log.exception(f"Error resolving the sub-agent model: {e}")
+                if __event_emitter__:
+                    await __event_emitter__(
+                        {"type": "status", "data": {"description": f"Sub-agent error: {e}", "done": True}}
+                    )
+                return json.dumps({"error": f"Could not use model {model_id}: {e}"}, ensure_ascii=False)
             resolved_model = filter_pipeline["model"]
             common_extra_params["__model__"] = resolved_model
             common_extra_params["__metadata__"]["model_id"] = filter_pipeline["model_id"]
@@ -2170,7 +2208,7 @@ RESPONSE REQUIREMENTS:
             "__event_emitter__": __event_emitter__,
             "__event_call__": follow_core_session(__event_call__, __metadata__),
             "__request__": __request__,
-            "__metadata__": __metadata__ or {},
+            "__metadata__": reply_citation_metadata(__metadata__),
             "__chat_id__": __chat_id__,
             "__message_id__": __message_id__,
             "__oauth_token__": __oauth_token__,
@@ -2222,13 +2260,18 @@ RESPONSE REQUIREMENTS:
             # MCP sessions must be opened and closed by this same parent task.
             prepared_tasks = []
             for _task in validated_tasks:
-                filter_pipeline = await resolve_model_filter_pipeline(
-                    self.valves.APPLY_INLET_FILTERS,
-                    __request__,
-                    model_id,
-                    common_extra_params["__metadata__"].get("filter_ids", []),
-                )
-                prepared_tasks.append((filter_pipeline, await ensure_tools(filter_pipeline)))
+                try:
+                    filter_pipeline = await resolve_model_filter_pipeline(
+                        self.valves.APPLY_INLET_FILTERS,
+                        __request__,
+                        model_id,
+                        common_extra_params["__metadata__"].get("filter_ids", []),
+                        user,
+                        task_route_messages(_task["prompt"]),
+                    )
+                    prepared_tasks.append((filter_pipeline, await ensure_tools(filter_pipeline)))
+                except Exception as e:
+                    prepared_tasks.append(e)
 
             parent_skills: list[str] = []
             if self.valves.ENABLE_SKILLS_TOOLS:
@@ -2273,7 +2316,10 @@ RESPONSE REQUIREMENTS:
                     await __event_emitter__(event)
 
                 try:
-                    filter_pipeline, (tools_dict, loaded_extra_params) = prepared_tasks[task_index - 1]
+                    prepared = prepared_tasks[task_index - 1]
+                    if isinstance(prepared, Exception):
+                        raise prepared
+                    filter_pipeline, (tools_dict, loaded_extra_params) = prepared
                     extra_params = {
                         **loaded_extra_params,
                         "__model__": filter_pipeline["model"],

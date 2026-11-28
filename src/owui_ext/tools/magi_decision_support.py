@@ -1,7 +1,7 @@
 """
 title: MAGI decision support
 author: https://github.com/skyzi000
-version: 0.2.27
+version: 0.2.28
 license: MIT
 required_open_webui_version: 0.7.0
 
@@ -31,6 +31,7 @@ from owui_ext.shared.agent_requests import (
     core_chat_completion,
     follow_core_session,
     own_metadata,
+    strip_empty_tool_request,
 )
 from owui_ext.shared.completion_response import format_chat_completion_error
 from owui_ext.shared.event_emitter import EventEmitter
@@ -40,10 +41,11 @@ from owui_ext.shared.inlet_filters import (
     isolate_request_state,
     isolate_tool_request,
     resolve_model_filter_pipeline,
+    task_route_messages,
 )
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients
 from owui_ext.shared.parsing import normalize_text, safe_json_loads
-from owui_ext.shared.prompt_utils import model_custom_tools
+from owui_ext.shared.prompt_utils import model_custom_tools, truncate_text
 from owui_ext.shared.skills import (
     extract_skill_ids,
     extract_skill_manifest,
@@ -60,6 +62,7 @@ from owui_ext.shared.tool_execution import (
     final_answer_instruction,
     order_file_events,
     process_tool_result,
+    reply_citation_metadata,
     take_tool_calls,
 )
 from owui_ext.shared.tool_loader import build_tools_dict
@@ -215,6 +218,17 @@ def build_agent_prompts(
     return system_prompt, user_prompt
 
 
+def role_reply_text(reply: Any) -> str:
+    if not isinstance(reply, dict):
+        return ""
+    texts = [reply["reasoning"]] if isinstance(reply.get("reasoning"), str) else []
+    for key in ("benefits", "risks"):
+        items = reply.get(key)
+        if isinstance(items, list):
+            texts.extend(item for item in items if isinstance(item, str))
+    return "\n".join(texts)
+
+
 async def generate_single_completion(
     request: Request,
     user: Any,
@@ -222,6 +236,7 @@ async def generate_single_completion(
     messages: List[dict],
     extra_params: dict,
     apply_inlet_filters: bool,
+    route_messages: list[dict],
 ) -> str:
     generate_chat_completion = core_chat_completion(extra_params)
 
@@ -230,6 +245,8 @@ async def generate_single_completion(
         request,
         model_id,
         extra_params.get("__metadata__", {}).get("filter_ids", []),
+        user,
+        route_messages,
     )
     metadata = own_metadata(
         {
@@ -254,6 +271,7 @@ async def generate_single_completion(
     form_data = await finalize_model_request(
         filter_pipeline, request, form_data, extra_params
     )
+    form_data = strip_empty_tool_request(form_data, final_answer=True)
     metadata["model_id"] = form_data["model"]
 
     response = await generate_chat_completion(
@@ -308,6 +326,8 @@ async def run_agent_loop(
             request,
             model_id,
             extra_params.get("__metadata__", {}).get("filter_ids", []),
+            user_obj,
+            messages,
         )
 
     agent_requests = AgentRequests(
@@ -364,16 +384,16 @@ async def run_agent_loop(
             )
         except Exception as exc:
             log.exception(f"Error in MAGI agent completion: {exc}")
-            return f"Error during MAGI agent execution: {exc}"
+            raise RuntimeError(f"Error during MAGI agent execution: {exc}") from exc
 
         error_msg = format_chat_completion_error(response)
         if error_msg is not None:
-            return error_msg
+            raise RuntimeError(error_msg)
 
         if isinstance(response, dict):
             choices = response.get("choices", [])
             if not choices:
-                return "No response from model"
+                raise RuntimeError("No response from model")
 
             content, tool_calls = take_tool_calls(choices[0], form_data, agent_requests.tool_state)
 
@@ -505,19 +525,13 @@ async def run_agent_loop(
             }
         )
 
-    form_data = await agent_requests.next_form(
+    form_data = await agent_requests.final_form(
         filter_pipeline,
-        copy.deepcopy(current_messages)
-        + [
-            {
-                "role": "user",
-                "content": final_answer_instruction(
-                    agent_requests.tool_state,
-                    "Maximum tool iterations reached. Provide your final answer based on gathered information.",
-                ),
-            }
-        ],
-        tools=None,
+        copy.deepcopy(current_messages),
+        final_answer_instruction(
+            agent_requests.tool_state,
+            "Maximum tool iterations reached. Provide your final answer based on gathered information.",
+        ),
     )
 
     try:
@@ -527,15 +541,16 @@ async def run_agent_loop(
             user=user_obj,
             bypass_filter=True,
         )
-        error_msg = format_chat_completion_error(response)
-        if error_msg is not None:
-            return error_msg
-        if isinstance(response, dict):
-            choices = response.get("choices", [])
-            if choices:
-                return choices[0].get("message", {}).get("content", "")
     except Exception as exc:
         log.exception(f"Error getting final MAGI agent response: {exc}")
+        raise RuntimeError(f"Error during MAGI agent execution: {exc}") from exc
+    error_msg = format_chat_completion_error(response)
+    if error_msg is not None:
+        raise RuntimeError(error_msg)
+    if isinstance(response, dict):
+        choices = response.get("choices", [])
+        if choices:
+            return choices[0].get("message", {}).get("content", "")
 
     if agent_requests.tool_state.stop_reason:
         return "MAGI agent stopped using tools without providing a final response."
@@ -572,6 +587,10 @@ class Tools:
             default=True,
             description="Enable image generation tools (generate_image, edit_image).",
         )
+        ENABLE_VIDEO_TOOLS: bool = Field(
+            default=True,
+            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+        )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
@@ -588,6 +607,10 @@ class Tools:
             default=True,
             description="Enable chat history tools (search_chats, view_chat).",
         )
+        ENABLE_USERS_TOOLS: bool = Field(
+            default=True,
+            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
+        )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=True,
             description="Enable memory tools (search_memories, add_memory, replace_memory_content).",
@@ -603,7 +626,7 @@ class Tools:
         ENABLE_TERMINAL_TOOLS: bool = Field(
             default=True,
             description=(
-                "Enable Open Terminal tools when terminal_id is available in chat metadata "
+                "Enable Open Terminal tools for the machine selected in the chat "
                 "(e.g., run_command, list_files, read_file, write_file, display_file)."
             ),
         )
@@ -645,9 +668,10 @@ class Tools:
         ENABLE_SUBAGENT_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable Core subagent tools (delegate_task, timer). Off by default because delegated "
+                "Enable Core subagent tools (delegate_task, timer, send_message). Off by default because delegated "
                 "sub-agents use the parent conversation's tools rather than this agent's restrictions, "
-                "and timer can schedule future work for the parent chat."
+                "timer can schedule future work for the parent chat, and send_message (Open WebUI 0.13.5+) "
+                "can post to the user's other chats and start replies there."
             ),
         )
         ENABLE_TASK_TOOLS: bool = Field(
@@ -735,7 +759,8 @@ class Tools:
         - decision: Majority vote result ("A", "B", "tie", or "no_decision")
         - vote_tally: Vote counts for each option
         - summary: Brief summary of the analysis
-        - agents: MELCHIOR, BALTHASAR, CASPER results with votes and reasoning
+        - agents: MELCHIOR, BALTHASAR, CASPER results with votes and reasoning; a role that failed to run counts as an abstention and has an "error" naming the cause instead
+        - error: With an action and the agents, instead of the above, when every role failed
         """
         __event_emitter__ = order_file_events(__event_emitter__, __metadata__, __request__)
         emitter = EventEmitter(__event_emitter__)
@@ -811,7 +836,7 @@ class Tools:
             "__event_emitter__": __event_emitter__,
             "__event_call__": follow_core_session(__event_call__, __metadata__),
             "__request__": __request__,
-            "__metadata__": __metadata__ or {},
+            "__metadata__": reply_citation_metadata(__metadata__),
             "__chat_id__": __chat_id__,
             "__message_id__": __message_id__,
             "__oauth_token__": __oauth_token__,
@@ -841,8 +866,28 @@ class Tools:
 
         agent_results: Dict[str, dict] = {}
         raw_outputs: Dict[str, str] = {}
+        failures: Dict[str, str] = {}
+        role_replies: Dict[str, str] = {}
 
         import asyncio
+
+        async def report_failure(role_name: str, error: Any) -> None:
+            failures[role_name] = truncate_text(str(error), 180)
+            agent_results[role_name] = {
+                "vote": "abstain",
+                "error": failures[role_name],
+                "benefits": [],
+                "risks": [],
+                "sources": [],
+            }
+            if self.valves.DEBUG:
+                raw_outputs[role_name] = f"Error: {failures[role_name]}"
+            await emitter.emit(
+                description=truncate_status(
+                    f"[{role_name}] Failed: {failures[role_name]}",
+                    self.valves.STATUS_TRUNCATE_CHARS,
+                )
+            )
 
         # Share tools and loaded context per effective model while each role
         # keeps its own Arena selection and filter pipeline.
@@ -881,8 +926,8 @@ class Tools:
 
         async def run_single_agent(
             role_name: str, perspective: str, filter_pipeline: dict, loaded_tools: tuple
-        ) -> Tuple[str, str, dict]:
-            """Run a single MAGI agent and return (role_name, raw_output, parsed_result)."""
+        ) -> Tuple[str, str, dict, str]:
+            """Run a single MAGI agent and return (role_name, raw_output, parsed_result, reply_text)."""
             tools_dict, loaded_extra_params = loaded_tools
             agent_extra_params = {
                 **loaded_extra_params,
@@ -918,26 +963,36 @@ class Tools:
                 status_truncate_chars=self.valves.STATUS_TRUNCATE_CHARS,
             )
 
-            parsed = safe_json_loads(content) or {
+            reply = safe_json_loads(content)
+            parsed = reply or {
                 "vote": "abstain",
                 "reasoning": content,
                 "benefits": [],
                 "risks": [],
                 "sources": [],
             }
-            return role_name, content, parsed
+            return role_name, content, parsed, role_reply_text(reply)
 
+        task_text = "\n".join(filter(None, (prop, prereq, opt_a, opt_b)))
+        route_messages = task_route_messages(task_text)
         try:
             # MCP sessions must be opened and closed by this same parent task.
             prepared_agents = []
             for role_name, perspective in roles:
-                filter_pipeline = await resolve_model_filter_pipeline(
-                    self.valves.APPLY_INLET_FILTERS,
-                    __request__,
-                    model_id,
-                    extra_params["__metadata__"].get("filter_ids", []),
-                )
-                loaded_tools = await ensure_tools(filter_pipeline)
+                try:
+                    filter_pipeline = await resolve_model_filter_pipeline(
+                        self.valves.APPLY_INLET_FILTERS,
+                        __request__,
+                        model_id,
+                        extra_params["__metadata__"].get("filter_ids", []),
+                        user,
+                        route_messages,
+                    )
+                    loaded_tools = await ensure_tools(filter_pipeline)
+                except Exception as e:
+                    log.exception(f"Error preparing the MAGI agent {role_name}: {e}")
+                    await report_failure(role_name, e)
+                    continue
                 prepared_agents.append((role_name, perspective, filter_pipeline, loaded_tools))
             await emitter.emit(
                 description=f"MAGI Starting: {prop}",
@@ -951,13 +1006,34 @@ class Tools:
         finally:
             await cleanup_mcp_clients(*all_mcp_clients)
 
-        for result in results:
-            if isinstance(result, Exception):
-                log.exception(f"Agent execution failed: {result}")
+        for prepared, result in zip(prepared_agents, results):
+            if isinstance(result, BaseException):
+                log.error(f"Agent execution failed ({prepared[0]}): {result}")
+                await report_failure(prepared[0], result)
                 continue
-            role_name, content, parsed = result
+            role_name, content, parsed, reply_text = result
             raw_outputs[role_name] = content
             agent_results[role_name] = parsed
+            role_replies[role_name] = reply_text
+
+        if len(failures) == len(roles):
+            causes = "; ".join(dict.fromkeys(failures.values()))
+            await emitter.emit(
+                description=truncate_status(
+                    f"MAGI Failed: all {len(roles)} roles failed ({causes})",
+                    self.valves.STATUS_TRUNCATE_CHARS,
+                ),
+                status="error",
+                done=True,
+            )
+            return json.dumps(
+                {
+                    "error": "All MAGI roles failed.",
+                    "agents": agent_results,
+                    "action": "Check each role's error, then retry or use another model.",
+                },
+                ensure_ascii=False,
+            )
 
         votes = []
         for role_name, _ in roles:
@@ -981,6 +1057,9 @@ class Tools:
             "vote_tally": tally,
             "agents": agent_results,
         }
+        summary_route_messages = task_route_messages(
+            task_text, (role_replies.get(role_name, "") for role_name, _ in roles)
+        )
 
         summary = ""
         try:
@@ -994,14 +1073,17 @@ class Tools:
                 ],
                 extra_params=extra_params,
                 apply_inlet_filters=self.valves.APPLY_INLET_FILTERS,
+                route_messages=summary_route_messages,
             )
         except Exception as exc:
             log.exception(f"Error generating summary: {exc}")
             summary = ""
 
         decision_text = opt_a if decision == "A" else opt_b if decision == "B" else decision
+        failed_roles = [role_name for role_name, _ in roles if role_name in failures]
         await emitter.emit(
-            description=f"MAGI Complete: {decision_text}",
+            description=f"MAGI Complete: {decision_text}"
+            + (f" ({', '.join(failed_roles)} failed)" if failed_roles else ""),
             status="complete",
             done=True,
         )

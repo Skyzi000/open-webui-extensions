@@ -29,7 +29,7 @@ import copy
 import inspect
 import logging
 import random
-from typing import Any
+from typing import Any, Iterable
 
 from fastapi import Request
 from starlette.datastructures import State
@@ -55,15 +55,46 @@ async def _inlet_filters_maybe_await(value: Any) -> Any:
     return value
 
 
+def task_route_messages(task_text: str, outputs: Iterable[str] = ()) -> list[dict]:
+    """The messages a router reads for one task, in Core's task-body shape: the user text, then each model response the request carries."""
+    return [
+        {"role": "user", "content": task_text},
+        *({"role": "assistant", "content": output} for output in outputs if output),
+    ]
+
+
+async def route_router_model(request: Request, router: dict, user: Any, messages: list | None) -> tuple[str, dict]:
+    """Pick a router model's target once, on the loop's own request."""
+    from fastapi import HTTPException
+    from open_webui.utils.router_models import resolve_router_model
+
+    selected_id, _strategy = await resolve_router_model(router["id"], {"messages": list(messages or [])}, user)
+    selected = request.app.state.MODELS.get(selected_id)
+    if not selected:
+        raise HTTPException(status_code=404, detail="Model not found")
+    return selected_id, selected
+
+
+async def _user_model(request: Request, user: Any, model_id: str) -> dict:
+    """The user's own model reached through their Tether (Core 0.13.4+), which shared models win over."""
+    try:
+        from open_webui.routers.openai import get_tether_model
+    except ImportError:
+        return {}
+    return await get_tether_model(request, user, model_id) or {}
+
+
 async def resolve_model_filter_pipeline(
     apply_filters: bool,
     request: Request,
     model_id: str,
     enabled_filter_ids: list[str] | None,
-) -> dict[str, Any] | None:
+    user: Any,
+    route_messages: list,
+) -> dict[str, Any]:
     """Resolve one nested model route and isolate its cached filter Valves."""
     request_state = getattr(request, "state", None)
-    direct_model = getattr(request_state, "model", None)
+    direct_model: Any = getattr(request_state, "model", None)
     server_models = request.app.state.MODELS
     is_direct_target = bool(
         getattr(request_state, "direct", False)
@@ -74,8 +105,12 @@ async def resolve_model_filter_pipeline(
     # Core gives the request-scoped Direct model precedence over a server
     # model with the same ID. Otherwise resolve Arena before filters so one
     # logical agent loop keeps the same child for every provider call.
-    model = direct_model if is_direct_target else server_models.get(model_id, {})
-    if not is_direct_target and model.get("owned_by") == "arena":
+    model = direct_model if is_direct_target else server_models.get(model_id) or await _user_model(
+        request, user, model_id
+    )
+    if not is_direct_target and model.get("owned_by") == "router":
+        model_id, model = await route_router_model(request, model, user, route_messages)
+    elif not is_direct_target and model.get("owned_by") == "arena":
         candidate_ids = model.get("info", {}).get("meta", {}).get("model_ids")
         filter_mode = model.get("info", {}).get("meta", {}).get("filter_mode")
         if candidate_ids and filter_mode == "exclude":

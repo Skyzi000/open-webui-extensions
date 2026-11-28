@@ -69,7 +69,7 @@ async def test_council_mcp_lifetime(monkeypatch, outcome):
     monkeypatch.setattr(council, "run_agent_loop", loop)
     monkeypatch.setattr(council, "register_view_skill", register_skill)
     monkeypatch.setattr(council, "extract_skill_manifest", lambda _messages: "<available_skills />")
-    monkeypatch.setattr(council, "get_available_models", AsyncMock(return_value=list(models.values())))
+    monkeypatch.setattr(council, "_visible_shared_models", AsyncMock(return_value=(list(models.values()), set(models))))
     request = SimpleNamespace(
         state=SimpleNamespace(),
         app=SimpleNamespace(state=SimpleNamespace(MODELS=models)),

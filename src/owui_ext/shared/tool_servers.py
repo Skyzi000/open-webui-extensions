@@ -80,13 +80,26 @@ def spec_without_call_metadata(tool: dict) -> dict:
     return spec
 
 
+def _core_runs_direct_tools() -> bool:
+    import inspect
+
+    from open_webui.utils.middleware import process_tool_result
+
+    return "direct_tool" in inspect.signature(process_tool_result).parameters
+
+
 async def resolve_direct_tool_servers_from_request_and_metadata(
     *,
     request: Optional[Request],
     metadata: Optional[dict],
     debug: bool = False,
 ) -> list[dict]:
-    """Resolve direct tool servers using core-gated metadata as source of truth."""
+    """Resolve direct tool servers using core-gated metadata as source of truth.
+
+    Core 0.13.4 replaced the browser's Direct connections with Tether, so there are none to resolve on it.
+    """
+    if not _core_runs_direct_tools():
+        return []
     metadata_has_tool_servers = isinstance(metadata, dict) and "tool_servers" in metadata
     servers: list[dict] = []
     missing_prompts: list[tuple[dict, dict]] = []
@@ -209,24 +222,26 @@ async def resolve_terminal_id_from_request_and_metadata(
     metadata: Optional[dict],
     debug: bool = False,
 ) -> str:
-    """Resolve ``terminal_id`` preferring the request body over metadata.
-
-    Open WebUI puts the active terminal binding in the request body
-    (top-level ``terminal_id`` or nested ``metadata.terminal_id``) and
-    in the inlet ``metadata`` dict the plugin is invoked with. The
-    request body is the source of truth -- metadata can be stale when
-    the user just switched terminals -- so the body wins when both are
-    present.
-    """
+    """Use Core's resolved machine selection when present, including an empty selection."""
+    try:
+        from open_webui.utils.machines import normalize_machine_id
+    except ImportError:
+        normalize_machine_id = None
 
     def _normalize(value: Any) -> str:
         if not isinstance(value, str):
             return ""
         return value.strip()
 
-    metadata_terminal_id = ""
-    if isinstance(metadata, dict):
-        metadata_terminal_id = _normalize(metadata.get("terminal_id"))
+    def _machine_id(data: Any) -> str:
+        if not isinstance(data, dict):
+            return ""
+        return _normalize(data["machine_id"] if "machine_id" in data else data.get("terminal_id"))
+
+    core_key = "machine_id" if normalize_machine_id is not None else "terminal_id"
+    if isinstance(metadata, dict) and core_key in metadata:
+        return _normalize(metadata[core_key])
+    metadata_terminal_id = _machine_id(metadata)
 
     request_terminal_id = ""
     if request is not None:
@@ -237,13 +252,11 @@ async def resolve_terminal_id_from_request_and_metadata(
                 if raw_body:
                     body = json.loads(raw_body)
                     if isinstance(body, dict):
-                        request_terminal_id = _normalize(body.get("terminal_id"))
-                        if not request_terminal_id:
-                            nested_metadata = body.get("metadata")
-                            if isinstance(nested_metadata, dict):
-                                request_terminal_id = _normalize(
-                                    nested_metadata.get("terminal_id")
-                                )
+                        if normalize_machine_id is not None:
+                            normalize_machine_id(body)
+                        request_terminal_id = _machine_id(body)
+                        if not request_terminal_id and "machine_id" not in body:
+                            request_terminal_id = _machine_id(body.get("metadata"))
             except Exception:
                 request_terminal_id = ""
 

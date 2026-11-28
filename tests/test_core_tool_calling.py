@@ -7,6 +7,7 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
+from core_features import CONNECTIONS_SETTING, ID_KEY, needs_direct_connections, patch_core_machines
 from open_webui.utils import middleware
 
 import test_core_agent_loops as h
@@ -292,24 +293,24 @@ async def test_tool_search_by_embeddings_gets_the_request_and_user(monkeypatch, 
 
 @pytest.mark.parametrize("entry", h.ENTRIES)
 async def test_a_personal_tether_terminal_reaches_the_children(monkeypatch, entry):
-    from open_webui.utils import terminals, tether, tools
-
     terminal_id = "tether:device"
-    monkeypatch.setattr(tether, "get_terminal_connections", AsyncMock(return_value=[{"id": terminal_id}]))
-    monkeypatch.setattr(terminals, "get_terminal_agents_md", AsyncMock(return_value=None))
     loader = AsyncMock(return_value={})
-    monkeypatch.setattr(tools, "get_terminal_tools", loader)
-
-    await h.run_entry(
-        monkeypatch, entry, h.answer, settings={"terminal_server.connections": []},
-        parent_metadata={**h.ENTRY_METADATA, "terminal_id": terminal_id}, valves={"ENABLE_TERMINAL_TOOLS": True},
+    patch_core_machines(
+        monkeypatch, connections=AsyncMock(return_value=[{"id": terminal_id}]),
+        agents_md=AsyncMock(return_value=None), tools=loader,
     )
 
-    assert loader.await_count and all(call.kwargs["terminal_id"] == terminal_id for call in loader.await_args_list)
+    await h.run_entry(
+        monkeypatch, entry, h.answer, settings={CONNECTIONS_SETTING: []},
+        parent_metadata={**h.ENTRY_METADATA, ID_KEY: terminal_id}, valves={"ENABLE_TERMINAL_TOOLS": True},
+    )
+
+    assert loader.await_count and all(call.kwargs[ID_KEY] == terminal_id for call in loader.await_args_list)
 
 
 @pytest.mark.parametrize("entry", h.ENTRIES)
 @pytest.mark.parametrize("specs_missing", [False, True])
+@needs_direct_connections
 async def test_direct_tools_of_children_leave_out_the_arguments_core_added_for_itself(monkeypatch, entry, specs_missing):
     h.keep_core_config(monkeypatch, {"chat.tool_call_labels.enable": True, **APPROVAL_SETTINGS})
     model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
@@ -686,7 +687,11 @@ async def test_a_reply_that_is_only_written_tool_calls_runs_them_like_core(monke
         message for body in sent for message in body["messages"]
         if message["role"] == "assistant" and message.get("tool_calls")
     ]
-    assert recovered and all(message["content"] == "" for message in recovered)
+    replayed = h.core_replay(
+        {"type": "function_call", "call_id": "call", "name": "call", "arguments": "{}", "status": "completed"},
+        {"type": "function_call_output", "call_id": "call", "output": [], "status": "completed"},
+    )[0]
+    assert recovered and all(message["content"] == replayed.get("content", "") for message in recovered)
 
 
 async def test_a_review_agent_can_submit_by_writing_the_submission_call(monkeypatch):

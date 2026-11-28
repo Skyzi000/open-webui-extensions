@@ -114,7 +114,7 @@ async def test_review_mcp_lifetime_across_effective_models(monkeypatch, outcome)
     monkeypatch.setattr(llm_review, "run_agent_loop", loop)
     monkeypatch.setattr(llm_review, "register_view_skill", register_skill)
     monkeypatch.setattr(llm_review, "extract_skill_manifest", lambda _messages: "<available_skills />")
-    monkeypatch.setattr(llm_review, "get_available_models", AsyncMock(return_value=[{"id": "arena"}]))
+    monkeypatch.setattr(llm_review, "_visible_shared_models", AsyncMock(return_value=([{"id": "arena"}], {"arena"})))
     monkeypatch.setattr(llm_review.EventEmitter, "finalize", capture_summary)
     request = SimpleNamespace(
         state=SimpleNamespace(),

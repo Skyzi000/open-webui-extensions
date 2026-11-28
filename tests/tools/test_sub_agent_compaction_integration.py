@@ -62,8 +62,14 @@ def _tool_call_response(call_id: str, name: str, arguments: dict | None = None) 
     }
 
 
-def _with_usage(response: dict, prompt_tokens: int) -> dict:
+def _with_usage(response: dict, prompt_tokens: int, reported_as: str = "usage") -> dict:
+    if reported_as == "timings":
+        return {**response, "timings": {"prompt_n": prompt_tokens - 10, "cache_n": 10}}
     return {**response, "usage": {"prompt_tokens": prompt_tokens}}
+
+
+def _reporting(prompt_tokens: int, reported_as: str):
+    return lambda response: _with_usage(response, prompt_tokens, reported_as)
 
 
 class _LoopHarness:
@@ -651,7 +657,8 @@ async def test_filters_apply_once_per_new_body_never_for_summary_or_resend(monke
 
 
 @pytest.mark.asyncio
-async def test_anchor_delta_hit_uses_usage_instead_of_full_estimate(monkeypatch):
+@pytest.mark.parametrize("reported_as", ["usage", "timings"])
+async def test_anchor_delta_hit_uses_usage_instead_of_full_estimate(monkeypatch, reported_as):
     harness = _LoopHarness(monkeypatch)
 
     async def small_tool(**kwargs):
@@ -659,9 +666,9 @@ async def test_anchor_delta_hit_uses_usage_instead_of_full_estimate(monkeypatch)
 
     tools = {"small": {"spec": {"name": "small"}, "callable": small_tool}}
     harness.script = [
-        _with_usage(_tool_call_response("c1", "small"), 50),
-        _with_usage(_tool_call_response("c2", "small"), 55),
-        _with_usage(_tool_call_response("c3", "small"), 60),
+        _reporting(50, reported_as)(_tool_call_response("c1", "small")),
+        _reporting(55, reported_as)(_tool_call_response("c2", "small")),
+        _reporting(60, reported_as)(_tool_call_response("c3", "small")),
         _text_response("done"),
     ]
 

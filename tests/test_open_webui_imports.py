@@ -24,6 +24,55 @@ from types import SimpleNamespace
 from typing import get_origin, get_args
 
 import pytest
+from core_features import make_user
+
+
+def test_agent_loop_tests_import_with_a_required_profile_image_url(monkeypatch):
+    import runpy
+    from pathlib import Path
+
+    from open_webui.models import users
+
+    class LegacyUserModel(users.UserModel):
+        profile_image_url: str
+
+    monkeypatch.setattr(users, "UserModel", LegacyUserModel)
+    namespace = runpy.run_path(str(Path(__file__).with_name("test_core_agent_loops.py")))
+    assert namespace["FILES_USER"]["profile_image_url"] == "/user.png"
+
+
+@pytest.mark.parametrize("missing", [
+    "open_webui.utils.machines", "open_webui.utils.terminals", "open_webui.utils.tether",
+    "open_webui.utils.router_models", "open_webui.utils.middleware", "open_webui.utils.misc",
+    "open_webui.tools.builtin", "open_webui.routers.openai",
+    "process_chat_payload", "process_tool_result", "get_reasoning_format",
+])
+def test_core_feature_markers_import_when_optional_core_apis_are_missing(monkeypatch, missing):
+    import runpy
+    from pathlib import Path
+
+    import_module, find_spec = importlib.import_module, importlib.util.find_spec
+
+    def import_optional(name, *args, **kwargs):
+        if name == missing or (name.endswith(".machines") and missing.endswith(".terminals")):
+            raise ModuleNotFoundError(name)
+        module = import_module(name, *args, **kwargs)
+        if name == "open_webui.utils.middleware" and not missing.startswith("open_webui."):
+            return SimpleNamespace(**{key: value for key, value in vars(module).items() if key != missing})
+        return module
+
+    def find_optional(name, *args, **kwargs):
+        if name == "open_webui.utils.machines" and missing.endswith(".terminals"):
+            return None
+        if name == "open_webui.utils.router_models" and name == missing:
+            raise ModuleNotFoundError(name)
+        return find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", import_optional)
+    monkeypatch.setattr(importlib.util, "find_spec", find_optional)
+    markers = runpy.run_path(str(Path(__file__).with_name("core_features.py")))
+    if missing.endswith((".machines", ".terminals")):
+        assert markers["MACHINE"] == "terminal"
 
 
 def import_error_message(module_path: str) -> str:
@@ -672,7 +721,7 @@ class TestFilterCompatibility:
         }
 
         pipeline = await resolve_model_filter_pipeline(
-            True, request, "nested", []
+            True, request, "nested", [], make_user(), []
         )
         result = await apply_inlet_filters_if_enabled(pipeline, request, form_data, {})
         result = await finalize_model_request(pipeline, request, result, {})
@@ -778,7 +827,7 @@ class TestFilterCompatibility:
             state=SimpleNamespace(filter_context=outer_context),
         )
         pipeline = await resolve_model_filter_pipeline(
-            True, request, "nested", []
+            True, request, "nested", [], make_user(), []
         )
         form_data = {"metadata": {}}
 
@@ -844,7 +893,7 @@ class TestFilterCompatibility:
             state=SimpleNamespace(),
         )
         pipeline = await resolve_model_filter_pipeline(
-            True, request, "nested", ["toggle-filter"]
+            True, request, "nested", ["toggle-filter"], make_user(), []
         )
 
         for iteration in range(2):
@@ -956,7 +1005,7 @@ class TestFilterCompatibility:
         )
 
         pipeline = await resolve_model_filter_pipeline(
-            True, request, "arena", ["toggle-filter"]
+            True, request, "arena", ["toggle-filter"], make_user(), []
         )
 
         for iteration in range(2):
@@ -1023,7 +1072,7 @@ class TestFilterCompatibility:
 
         monkeypatch.setattr(random, "choice", choose)
         pipeline = await resolve_model_filter_pipeline(
-            False, request, "arena", []
+            False, request, "arena", [], make_user(), []
         )
 
         for _ in range(2):
@@ -1107,7 +1156,7 @@ class TestFilterCompatibility:
         )
 
         pipeline = await resolve_model_filter_pipeline(
-            True, request, model_id, []
+            True, request, model_id, [], make_user(), []
         )
         form_data = {"model": model_id, "metadata": {}}
         result = await apply_inlet_filters_if_enabled(
@@ -1186,6 +1235,7 @@ class TestFilterCompatibility:
         monkeypatch.setattr(
             chat_utils, "generate_chat_completion", generate_chat_completion
         )
+        user = SimpleNamespace()
         request = SimpleNamespace(
             app=SimpleNamespace(
                 state=SimpleNamespace(MODELS={"nested": {"id": "nested"}})
@@ -1195,7 +1245,7 @@ class TestFilterCompatibility:
 
         result = await sub_agent.run_sub_agent_loop(
             request=request,
-            user=SimpleNamespace(),
+            user=user,
             model_id="nested",
             messages=[{"role": "user", "content": "work"}],
             tools_dict={"noop": {"spec": {"name": "noop"}}},
@@ -1206,7 +1256,7 @@ class TestFilterCompatibility:
 
         assert result == "done"
         assert resolve_calls == [
-            (True, request, "nested", ["initial-filter"])
+            (True, request, "nested", ["initial-filter"], user, [{"role": "user", "content": "work"}])
         ]
         assert stage_calls == [
             ("inlet", pipeline),
@@ -1261,7 +1311,7 @@ class TestFilterCompatibility:
         )
 
         pipeline = await resolve_model_filter_pipeline(
-            True, request, "nested", ["enabled-filter"]
+            True, request, "nested", ["enabled-filter"], make_user(), []
         )
         form_data = {"metadata": {}}
         result = await apply_inlet_filters_if_enabled(
@@ -1310,7 +1360,7 @@ class TestFilterCompatibility:
         )
 
         pipeline = await resolve_model_filter_pipeline(
-            True, request, "nested", []
+            True, request, "nested", [], make_user(), []
         )
         result = await apply_inlet_filters_if_enabled(
             pipeline, request, form_data, {}
@@ -1326,20 +1376,22 @@ class TestTerminalCompatibility:
 
     @pytest.mark.parametrize("inline", [False, True])
     def test_build_terminal_file_tool_result(self, inline):
-        from open_webui.utils.middleware import build_terminal_file_tool_result
+        from core_features import ID_KEY, ID_PREFIX
+        from open_webui.utils import middleware
 
-        result = build_terminal_file_tool_result(
+        builder = getattr(middleware, "build_machine_file_tool_result", None) or middleware.build_terminal_file_tool_result
+        result = builder(
             "display_file",
             {"path": "/tmp/test.html", "inline": inline},
             ({"exists": True, "path": "/tmp/test.html"}, {}),
-            {"tool_id": "terminal:test"},
+            {"tool_id": f"{ID_PREFIX}test"},
             {"chat_id": "chat-1"},
         )
 
         assert result is not None
         assert result["type"] == "file"
         assert result["source"] == "open_terminal"
-        assert result["terminal_id"] == "test"
+        assert result[ID_KEY] == "test"
         assert result["session_id"] == "chat-1"
         assert result.get("displayed", False) is inline
 

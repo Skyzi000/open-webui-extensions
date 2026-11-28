@@ -6,6 +6,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from core_features import ID_KEY, ID_PREFIX, helper, machines, needs_direct_connections
 from pydantic import BaseModel
 
 # Add tools directory to path
@@ -108,10 +109,10 @@ BUILTIN_CATALOG_MODULES = [
 ]
 
 CONFIGURABLE_BUILTIN_MODULES = [
-    ("sub_agent", sub_agent, (True, False, True)),
-    ("magi_decision_support", magi_decision_support, (True, False, True)),
-    ("multi_model_council", multi_model_council, (True, False, True)),
-    ("llm_review", llm_review, (True, False, False)),
+    ("sub_agent", sub_agent, (True, False, True, True, True)),
+    ("magi_decision_support", magi_decision_support, (True, False, True, True, True)),
+    ("multi_model_council", multi_model_council, (True, False, True, True, True)),
+    ("llm_review", llm_review, (True, False, False, True, True)),
 ]
 
 
@@ -775,7 +776,7 @@ async def test_sub_agent_uses_request_body_terminal_id_when_metadata_missing(
 
 
 @pytest.mark.asyncio
-async def test_sub_agent_prefers_request_terminal_id_over_metadata(
+async def test_sub_agent_prefers_metadata_terminal_id_over_request_body(
     monkeypatch, dummy_request
 ):
     import open_webui.utils.tools as ow_tools
@@ -821,7 +822,7 @@ async def test_sub_agent_prefers_request_terminal_id_over_metadata(
         self_tool_id=None,
     )
 
-    assert called_terminal_ids == ["term-parent"]
+    assert called_terminal_ids == ["term-metadata"]
     assert "run_command" in tools_dict
 
 
@@ -865,7 +866,7 @@ async def test_sub_agent_uses_request_body_terminal_id_before_json(
     valves = sub_agent.Tools().valves
     valves.ENABLE_TERMINAL_TOOLS = True
 
-    metadata = {"tool_ids": [], "features": {}, "terminal_id": "term-metadata"}
+    metadata = {"tool_ids": [], "features": {}}
     tools_dict, _ = await sub_agent.load_sub_agent_tools(
         request=dummy_request,
         user=SimpleNamespace(id="u1"),
@@ -1037,8 +1038,8 @@ async def test_multi_model_council_resolves_terminal_once_before_parallel_member
         resolve_calls.append(1)
         return "term-shared"
 
-    async def fake_get_available_models(request, user):
-        return [{"id": "model-a"}, {"id": "model-b"}]
+    async def fake_visible_shared_models(request, user):
+        return [{"id": "model-a"}, {"id": "model-b"}], {"model-a", "model-b"}
 
     async def fake_build_tools_dict(
         *,
@@ -1071,8 +1072,8 @@ async def test_multi_model_council_resolves_terminal_once_before_parallel_member
     )
     monkeypatch.setattr(
         multi_model_council,
-        "get_available_models",
-        fake_get_available_models,
+        "_visible_shared_models",
+        fake_visible_shared_models,
     )
     monkeypatch.setattr(
         multi_model_council,
@@ -1957,6 +1958,7 @@ async def test_sub_agent_direct_tool_without_specs_is_not_loaded(monkeypatch, du
     assert "__direct_tool_server_system_prompts__" not in extra_params
 
 
+@needs_direct_connections
 @pytest.mark.asyncio
 async def test_sub_agent_execute_direct_tool_uses_event_call_and_session_id():
     events = []
@@ -2342,6 +2344,7 @@ async def test_magi_build_tools_dict_ignores_unloaded_direct_tool_prompts(dummy_
     assert "__direct_tool_server_system_prompts__" not in extra_params
 
 
+@needs_direct_connections
 @pytest.mark.asyncio
 async def test_parallel_tools_executes_direct_tool_via_event_call(
     dummy_request, mock_user
@@ -2433,8 +2436,10 @@ def test_builtin_memory_category_includes_v010_memory_tools(module_name, module,
             "files",
             {"list_chat_files", "query_chat_files", "grep_chat_files", "view_file", "display_file"},
         ),
-        ("ENABLE_SUBAGENT_TOOLS", "subagents", {"delegate_task", "timer"}),
+        ("ENABLE_SUBAGENT_TOOLS", "subagents", {"delegate_task", "timer", "send_message"}),
         ("ENABLE_NOTIFICATION_TOOLS", "notifications", {"notify"}),
+        ("ENABLE_VIDEO_TOOLS", "video", {"generate_video"}),
+        ("ENABLE_USERS_TOOLS", "users", {"search_users"}),
     ],
 )
 def test_builtin_catalog_includes_v011_tools(
@@ -2462,6 +2467,8 @@ def test_v011_builtin_valves_have_safe_defaults(
         valves.ENABLE_FILE_TOOLS,
         valves.ENABLE_SUBAGENT_TOOLS,
         valves.ENABLE_NOTIFICATION_TOOLS,
+        valves.ENABLE_VIDEO_TOOLS,
+        valves.ENABLE_USERS_TOOLS,
     ) == expected_defaults, module_name
 
 
@@ -2484,7 +2491,10 @@ async def test_build_tools_dict_filters_disabled_v011_builtin_categories(
                 "grep_chat_files",
                 "delegate_task",
                 "timer",
+                "send_message",
                 "notify",
+                "generate_video",
+                "search_users",
             }
         }
 
@@ -2499,6 +2509,8 @@ async def test_build_tools_dict_filters_disabled_v011_builtin_categories(
             ENABLE_FILE_TOOLS=False,
             ENABLE_SUBAGENT_TOOLS=False,
             ENABLE_NOTIFICATION_TOOLS=False,
+            ENABLE_VIDEO_TOOLS=False,
+            ENABLE_USERS_TOOLS=False,
         ),
         extra_params={},
         tool_id_list=[],
@@ -2832,7 +2844,7 @@ async def test_user_shell_tools_inherit_parent_core_permission(
     provenance = (
         {"direct": True, "server": {"url": selector, "is_terminal": True}}
         if direct
-        else {"type": "terminal", "tool_id": f"terminal:{selector}"}
+        else {"type": "terminal", "tool_id": f"{ID_PREFIX}{selector}"}
     )
     parent_tools = {name: {**provenance, "spec": {"name": name, "description": f"Parent {name}."}} for name in names}
     if case == "parent_missing":
@@ -2841,7 +2853,7 @@ async def test_user_shell_tools_inherit_parent_core_permission(
         parent_tools = {name: {"type": "tool", "tool_id": "custom"} for name in names}
     elif case == "parent_other_terminal":
         parent_tools = {
-            name: {"type": "terminal", "tool_id": "terminal:other"} for name in names
+            name: {"type": "terminal", "tool_id": f"{ID_PREFIX}other"} for name in names
         }
     elif case == "only_read_allowed":
         parent_tools.pop("send_user_terminal_input")
@@ -2856,7 +2868,7 @@ async def test_user_shell_tools_inherit_parent_core_permission(
 
     async def get_terminal_tools(**kwargs):
         return {
-            name: {"type": "terminal", "tool_id": f"terminal:{child_selector}", "spec": {"name": name}}
+            name: {"type": "terminal", "tool_id": f"{ID_PREFIX}{child_selector}", "spec": {"name": name}}
             for name in names
         } if not direct else {}
 
@@ -2922,15 +2934,15 @@ async def test_tool_loader_reads_terminal_agents_md_once_when_requested(
     monkeypatch, dummy_request, case
 ):
     calls = []
-    module = ModuleType("open_webui.utils.terminals")
+    module = ModuleType(machines.__name__)
 
-    async def get_terminal_agents_md(request, user, metadata, extra_params):
-        calls.append(metadata["terminal_id"])
+    async def get_agents_md(request, user, metadata, extra_params):
+        calls.append(metadata[ID_KEY])
         return None if case == "no_file" else "# AGENTS.md\n\nUse the project conventions."
 
     if case != "legacy":
-        module.get_terminal_agents_md = get_terminal_agents_md
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", module)
+        setattr(module, helper("agents_md"), get_agents_md)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
     metadata = {}
     extra_params = {"__metadata__": metadata, "__terminal_agents_md__": "stale"}
 

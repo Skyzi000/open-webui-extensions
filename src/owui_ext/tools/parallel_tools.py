@@ -1,7 +1,7 @@
 """
 title: Parallel Tools
 author: skyzi000
-version: 0.2.15
+version: 0.2.16
 license: MIT
 required_open_webui_version: 0.11.0
 description: Execute multiple independent tool calls in parallel for faster results.
@@ -30,6 +30,7 @@ from owui_ext.shared.async_utils import maybe_await
 from owui_ext.shared.tool_execution import (
     CITATION_TOOLS,
     attach_displayed_upload,
+    cite_tool_result,
     core_version,
     emit_terminal_tool_event,
     execute_direct_tool_call,
@@ -44,7 +45,7 @@ from owui_ext.shared.tool_execution import (
     split_tool_result_files,
     structure_terminal_file_tool_result,
 )
-from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, VALVE_TO_CATEGORY
+from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, NESTED_EXCLUDED_BUILTIN_IDS, VALVE_TO_CATEGORY
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +60,20 @@ class ToolCallItem(BaseModel):
 # ============================================================================
 # Helper functions (outside class - AI cannot invoke these)
 # ============================================================================
+
+
+def is_machine_ref(value: Any) -> bool:
+    """A ``machine:`` (or former ``terminal:``) tool or skill ID, as Core 0.13.5 reads them."""
+    return isinstance(value, str) and value.startswith(("machine:", "terminal:"))
+
+
+def same_tool_id(saved_id: Any, tool_id: Any) -> bool:
+    """Whether *saved_id* names *tool_id*: the same ID, or the ``machine:`` and former ``terminal:`` IDs of one machine."""
+    return saved_id == tool_id or (
+        is_machine_ref(saved_id)
+        and is_machine_ref(tool_id)
+        and saved_id.split(":", 1)[1] == tool_id.split(":", 1)[1]
+    )
 
 
 def select_caller_tools(
@@ -87,7 +102,10 @@ def select_caller_tools(
             if not isinstance(tool, dict):
                 continue
         tool_id = tool.get("tool_id") or mcp_tool_ids.get(id(tool.get("client")), "")
-        if tool_id in excluded_ids:
+        if (
+            any(same_tool_id(excluded_id, tool_id) for excluded_id in excluded_ids)
+            or tool_id in NESTED_EXCLUDED_BUILTIN_IDS
+        ):
             continue
         if tool.get("type") == "builtin":
             if name in disabled_builtins:
@@ -288,34 +306,37 @@ async def execute_single_tool(
             except json.JSONDecodeError:
                 pass  # Keep as string if not valid JSON
 
+        citation_context = None
         # Extract and emit citation sources for tools that generate them
-        if event_emitter and result and tool_name in CITATION_TOOLS:
+        if result and tool_name in CITATION_TOOLS:
             # For citation extraction, we need a string representation
             result_str = (
                 result
                 if isinstance(result, str)
                 else json.dumps(result, ensure_ascii=False, default=str)
             )
-            try:
-                from open_webui.utils.middleware import (
-                    get_citation_source_from_tool_result,
-                )
-
-                tool_id = tools_dict.get(tool_name, {}).get("tool_id", "")
-                citation_sources = get_citation_source_from_tool_result(
-                    tool_name=tool_name,
-                    tool_params=filtered_args,
-                    tool_result=result_str,
-                    tool_id=tool_id,
-                )
-                for source in citation_sources:
-                    await event_emitter({"type": "source", "data": source})
-            except Exception as e:
-                log.warning(f"Error extracting citation sources from {tool_name}: {e}")
+            metadata = extra_params.get("__metadata__") or {}
+            model_id = metadata.get("model_id")
+            chat_model = metadata.get("model") or {}
+            if chat_model.get("id") != model_id:
+                state = getattr(getattr(extra_params.get("__request__"), "app", None), "state", None)
+                chat_model = getattr(state, "MODELS", {}).get(model_id) or {}
+            cited = await cite_tool_result(
+                tool_name,
+                filtered_args,
+                result_str,
+                tools_dict.get(tool_name, {}),
+                {**extra_params, "__model__": chat_model},
+                event_emitter,
+            )
+            prefix = f"{result_str}\n\n"
+            if cited.startswith(prefix):
+                citation_context = cited[len(prefix):]
 
         return {
             "tool_name": tool_name,
             "result": result,
+            **({"citation_context": citation_context} if citation_context is not None else {}),
             **({"images": tool_result_images} if tool_result_images else {}),
             **({"files": tool_result_files} if tool_result_files else {}),
             **(
@@ -364,8 +385,8 @@ class Tools:
         ENABLE_SUBAGENT_TOOLS: bool = Field(
             default=True,
             description=(
-                "Enable Core subagent tools (delegate_task, timer) when available in the current chat. "
-                "Disable this only to prevent Parallel Tools from executing delegation and timer calls."
+                "Enable Core subagent tools (delegate_task, timer, send_message) when available in the current chat. "
+                "Disable this only to prevent Parallel Tools from executing delegation, timer, and send_message calls."
             ),
         )
         ENABLE_TERMINAL_TOOLS: bool = Field(

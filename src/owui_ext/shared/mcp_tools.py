@@ -382,8 +382,7 @@ async def resolve_mcp_tools(
                     ):
                         continue
 
-                    safe_prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", server_id)
-                    prefixed_name = f"{safe_prefix}_{tool_name}"
+                    prefixed_name = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{server_id}_{tool_name}")
                     # Providers reject tool names over 64 characters.
                     if len(prefixed_name) > 64:
                         prefixed_name = (

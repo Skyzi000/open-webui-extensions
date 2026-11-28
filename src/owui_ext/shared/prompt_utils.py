@@ -70,10 +70,13 @@ def _append_tool_server_prompts(form_data: dict, extra_params: dict) -> dict:
         for message in messages
     ):
         try:
-            from open_webui.utils.terminals import add_terminal_agents_md
+            from open_webui.utils.machines import add_machine_agents_md as add_terminal_agents_md
         except ImportError:
-            pass  # Older Core versions do not support terminal AGENTS.md.
-        else:
+            try:
+                from open_webui.utils.terminals import add_terminal_agents_md
+            except ImportError:
+                add_terminal_agents_md = None  # Older Core versions do not support terminal AGENTS.md.
+        if add_terminal_agents_md is not None:
             messages = add_terminal_agents_md(messages, agents_md)
     form_data["messages"] = messages
     return form_data

@@ -2,7 +2,7 @@
 title: LLM Review
 description: Run a collaborative writing process where multiple persona agents each produce a distinct, original draft — drafting independently, reviewing peers, and revising their own draft across multiple rounds. Returns one divergent draft per persona rather than a merged output. Independent implementation inspired by arXiv:2601.08003 "LLM Review".
 author: https://github.com/skyzi000
-version: 0.5.21
+version: 0.5.22
 license: MIT
 required_open_webui_version: 0.7.0
 """
@@ -29,7 +29,7 @@ from owui_ext.shared.agent_requests import (
 from owui_ext.shared.async_utils import maybe_await
 from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, VALVE_TO_CATEGORY
 from owui_ext.shared.completion_response import format_chat_completion_error
-from owui_ext.shared.inlet_filters import isolate_tool_request, resolve_model_filter_pipeline
+from owui_ext.shared.inlet_filters import isolate_tool_request, resolve_model_filter_pipeline, task_route_messages
 from owui_ext.shared.model_features import (
     model_has_note_knowledge,
     model_knowledge_tools_enabled,
@@ -51,11 +51,14 @@ from owui_ext.shared.tool_execution import (
     normalize_terminal_tools_result,
     order_file_events,
     process_tool_result,
+    reply_citation_metadata,
     resolve_call_tool,
     take_tool_calls,
+    tool_call_failed,
+    tool_call_labels,
 )
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients, resolve_mcp_tools
-from owui_ext.shared.models import extract_model_ids, get_available_models
+from owui_ext.shared.models import extract_model_ids, get_available_models, validate_model_ids
 from owui_ext.shared.skills import (
     extract_skill_ids,
     extract_skill_manifest,
@@ -336,6 +339,8 @@ def _render_shell_html(
         "body.dark .log .toolcall[data-status=\"running\"] .tc-icon{color:#a5b4fc}"
         ".log .toolcall[data-status=\"done\"] .tc-icon{color:#10b981}"
         "body.dark .log .toolcall[data-status=\"done\"] .tc-icon{color:#6ee7b7}"
+        ".log .toolcall[data-status=\"failed\"] .tc-icon{color:#ef4444}"
+        "body.dark .log .toolcall[data-status=\"failed\"] .tc-icon{color:#f87171}"
         ".log .toolcall .tc-spin{animation:tcspin 1.2s linear infinite;display:inline-block}"
         "@keyframes tcspin{to{transform:rotate(360deg)}}"
         ".log .toolcall[data-status=\"running\"]>summary .tc-label{color:#6366f1}"
@@ -477,12 +482,15 @@ def _render_shell_html(
         "const st=x.status||'running';"
         "const icon=st==='running'"
         "?'<span class=\"tc-icon tc-spin\">\u25d0</span>'"
+        ":st==='failed'"
+        "?'<span class=\"tc-icon tc-fail\">\u2717</span>'"
         ":'<span class=\"tc-icon tc-check\">\u2713</span>';"
-        "const label=st==='running'"
+        "const given=(x.labels||{})[st==='running'?'running':'completed'];"
+        "const label=given?esc(given):st==='running'"
         "?`Executing <b>${esc(x.name||'')}</b>\u2026`"
         ":`View Result from <b>${esc(x.name||'')}</b>`;"
         "const argsBlk=renderArgs(x.args);"
-        "const resultBlk=(st==='done')?renderResult(x.result):'';"
+        "const resultBlk=(st!=='running')?renderResult(x.result):'';"
         "const oid=`tc-${esc(x.id||x.name||'x')}`;"
         # No explicit chevron element in HTML — the CSS ::after rule for
         # .log .toolcall > summary draws the single right-aligned chevron.
@@ -598,10 +606,11 @@ def _render_shell_html(
         "const cls=statusClass(s);"
         "const acts=(a.activities||[]);"
         "const renderAct=(x)=>{"
-        "if(x.kind==='tool_call')return renderToolCall(x);"
-        "const glyph=KIND_GLYPH[x.kind]||'\u2022';"
+        "if(x.kind==='tool_call'&&!x.submission)return renderToolCall(x);"
+        "const kind=x.submission?'info':x.kind;"
+        "const glyph=x.submission&&x.status==='failed'?'\u2717':(KIND_GLYPH[kind]||'\u2022');"
         "const txt=x.kind==='thinking'?'thinking\u2026':(x.text||'');"
-        "return `<div class=\"li ${esc(x.kind||'')}\">"
+        "return `<div class=\"li ${esc(kind||'')}\">"
         "<span class=\"k\">${esc(glyph)}</span>"
         "<span class=\"t\">${esc(txt)}</span></div>`;"
         "};"
@@ -1453,6 +1462,7 @@ def _render_final_html(summary: dict) -> str:
 
 
 _ACTIVITY_LOG_LIMIT = 12
+_TOOL_CALL_CARD_KEY = "llm_review_tool_call"
 
 
 def _truncate(s: Any, n: int = 160) -> str:
@@ -1461,7 +1471,7 @@ def _truncate(s: Any, n: int = 160) -> str:
     return text if len(text) <= n else text[: n - 1] + "\u2026"
 
 
-def _parse_agent_status(agent_name: str, description: str) -> Optional[dict]:
+def _parse_agent_status(agent_name: str, description: str, final_submission: bool = False) -> Optional[dict]:
     """Pull a run_agent_loop status line apart into a structured activity.
 
     run_agent_loop emits lines like "[{agent_name}] Step 2: Calling foo" —
@@ -1500,14 +1510,7 @@ def _parse_agent_status(agent_name: str, description: str) -> Optional[dict]:
     if exec_match:
         name = exec_match.group(1).strip()
         raw_args = exec_match.group(2)
-        # Submission pseudo-tools carry the full draft / review payload in
-        # their arguments, which the Draft / Review side-panels already
-        # render. Dumping the same bytes into the activity feed here would
-        # both spam the feed and race with live truncation — collapse them
-        # to a one-line info card instead. Peek at args to distinguish the
-        # initial vs revised label without waiting for the ``returned:``
-        # status (which is filtered out below).
-        if name == "submit_draft":
+        if name == "submit_draft" and not final_submission:
             parsed_args: Any = {}
             try:
                 parsed_args = json.loads(raw_args)
@@ -1517,10 +1520,10 @@ def _parse_agent_status(agent_name: str, description: str) -> Optional[dict]:
                 parsed_args.get("changes_made")
                 or parsed_args.get("feedback_declined")
             ):
-                return {"kind": "info", "text": "Revised draft submitted"}
-            return {"kind": "info", "text": "Draft submitted"}
-        if name == "submit_review":
-            return {"kind": "info", "text": "Review submitted"}
+                return {"kind": "executing", "name": name, "submission": "Revised draft"}
+            return {"kind": "executing", "name": name, "submission": "Draft"}
+        if name == "submit_review" and not final_submission:
+            return {"kind": "executing", "name": name, "submission": "Review"}
         # Keep args readable but cap so huge payloads don't blow up
         # postMessage traffic on every push.
         args = _truncate(raw_args, 1500)
@@ -1528,12 +1531,6 @@ def _parse_agent_status(agent_name: str, description: str) -> Optional[dict]:
     returned_match = re.match(r"([^\s]+)\s+returned:\s*(.*)$", rest, re.DOTALL)
     if returned_match:
         name = returned_match.group(1).strip()
-        # Drop the submission-tool acknowledgement — the matching
-        # ``Executing`` line was already rendered as a "submitted" info
-        # card above, so the "tool_name received..." echo would just be
-        # redundant noise right under it.
-        if name in ("submit_draft", "submit_review"):
-            return None
         result = _truncate(returned_match.group(2), 2000)
         return {"kind": "result", "name": name, "result": result}
     if ("Max iterations" in rest and "reached" in rest) or rest.startswith("Tool use stopped"):
@@ -1823,31 +1820,37 @@ class EventEmitter:
             log_list.append({"kind": "thinking"})
         elif kind == "executing":
             self._tc_counter = getattr(self, "_tc_counter", 0) + 1
+            submission = activity.get("submission")
             log_list.append(
                 {
                     "kind": "tool_call",
                     "id": f"tc{self._tc_counter}",
+                    "call_id": activity.get("call_id"),
                     "name": str(activity.get("name") or ""),
                     "args": str(activity.get("args") or ""),
                     "result": "",
                     "status": "running",
+                    **({"labels": activity["labels"]} if activity.get("labels") else {}),
+                    **({"submission": submission, "text": f"Submitting {submission.lower()}…"} if submission else {}),
                 }
             )
         elif kind == "result":
             name = str(activity.get("name") or "")
+            call_id = activity.get("call_id")
             result_text = str(activity.get("result") or "")
             matched = False
-            # Pair with the most recent still-running tool_call of the
-            # same name. We assume FIFO completion within one agent's
-            # step, which matches run_agent_loop's serial tool loop.
             for entry in reversed(log_list):
                 if (
                     entry.get("kind") == "tool_call"
-                    and entry.get("name") == name
+                    and entry.get("call_id") == call_id
+                    and (call_id is not None or entry.get("name") == name)
                     and entry.get("status") == "running"
                 ):
                     entry["result"] = result_text
-                    entry["status"] = "done"
+                    entry["status"] = activity.get("status") or "done"
+                    if submission := entry.get("submission"):
+                        outcome = "submission failed" if entry["status"] == "failed" else "submitted"
+                        entry["text"] = f"{submission} {outcome}"
                     matched = True
                     break
             if not matched:
@@ -1861,7 +1864,7 @@ class EventEmitter:
                         "name": name,
                         "args": "",
                         "result": result_text,
-                        "status": "done",
+                        "status": activity.get("status") or "done",
                     }
                 )
         elif kind in ("speech", "info"):
@@ -2078,6 +2081,10 @@ class EventEmitter:
             self._reviews_by_author = {}
             await self._flush()
 
+    @property
+    def shows_tool_cards(self) -> bool:
+        return self._rich_enabled and self._rich_initialized
+
     def wrap_agent(
         self, model_id: str, agent_name: str
     ) -> Callable[[dict], Any]:
@@ -2094,6 +2101,10 @@ class EventEmitter:
         async def wrapped(event: dict) -> None:
             is_status = isinstance(event, dict) and event.get("type") == "status"
             data = (event.get("data") or {}) if is_status else {}
+            card = data.get(_TOOL_CALL_CARD_KEY) if isinstance(data, dict) else None
+            if card is not None:
+                data = {key: value for key, value in data.items() if key != _TOOL_CALL_CARD_KEY}
+                event = {**event, "data": data}
             description = data.get("description") if isinstance(data, dict) else None
             forwarded = event
             if isinstance(description, str) and description.startswith(f"[{agent_name}]"):
@@ -2111,9 +2122,12 @@ class EventEmitter:
                 return
             if not isinstance(description, str):
                 return
-            parsed = _parse_agent_status(agent_name, description)
+            final_submission = isinstance(card, dict) and bool(card.get("final_submission"))
+            parsed = _parse_agent_status(agent_name, description, final_submission)
             if parsed is None:
                 return
+            if isinstance(card, dict) and parsed.get("kind") in ("executing", "result"):
+                parsed = {**parsed, **card}
             await self.push_activity(model_id, parsed)
 
         return wrapped
@@ -2860,6 +2874,18 @@ def _normalize_str_list(value: Any) -> list[str]:
     return [normalize_text(item) for item in value if normalize_text(item)]
 
 
+def submitted_feedback_text(payload: dict) -> str:
+    return "\n".join(
+        text
+        for text in (
+            normalize_text(payload.get("key_feedback")),
+            *_normalize_str_list(payload.get("strengths")),
+            *_normalize_str_list(payload.get("improvements")),
+        )
+        if text
+    )
+
+
 def normalize_draft_result(parsed: Optional[dict], fallback_text: str) -> dict:
     if not isinstance(parsed, dict):
         return {
@@ -2931,6 +2957,7 @@ async def run_agent_loop(
     filter_pipeline: Optional[dict] = None,
     send_model_custom_tools: bool = True,
     skills: list[str] = (),
+    display_labels: bool = False,
 ) -> str:
     """Run the LLM Review agent tool loop until completion.
 
@@ -2963,14 +2990,34 @@ async def run_agent_loop(
             request,
             model_id,
             extra_params.get("__metadata__", {}).get("filter_ids", []),
+            user_obj,
+            messages,
         )
 
     custom_tools = (
         await model_custom_tools(filter_pipeline) if send_model_custom_tools else []
     )
     agent_requests = AgentRequests(
-        tools_dict or {}, extra_params, custom_tools, submission_tool_names or ()
+        tools_dict or {}, extra_params, custom_tools, submission_tool_names or (), display_labels=display_labels
     )
+
+    async def emit_tool_result(
+        card_id: str, tool_name: str, content: str, recorded_before: int, *, final_submission: bool = False
+    ) -> None:
+        if not event_emitter:
+            return
+        preview = content.replace("\n", " ") if content else "(empty)"
+        failed = tool_call_failed(agent_requests.tool_state, recorded_before, content)
+        await event_emitter({
+            "type": "status",
+            "data": {
+                "description": f"[{agent_name}] {tool_name} returned: {preview}",
+                "done": False,
+                _TOOL_CALL_CARD_KEY: {
+                    "call_id": card_id, "status": "failed" if failed else "done", "final_submission": final_submission,
+                },
+            },
+        })
 
     current_messages = await agent_requests.prepare(
         filter_pipeline,
@@ -3231,7 +3278,9 @@ async def run_agent_loop(
                 tool_name = tc_func.get("name", "unknown") if isinstance(tc_func, dict) else "unknown"
                 tool_args_raw = tc_func.get("arguments", "{}") if isinstance(tc_func, dict) else "{}"
 
+                card_id = uuid.uuid4().hex
                 if event_emitter:
+                    labels = tool_call_labels(tools_dict.get(tool_name), tool_args_raw)
                     await event_emitter(
                         {
                             "type": "status",
@@ -3240,10 +3289,12 @@ async def run_agent_loop(
                                     agent_name, tool_name, tool_args_raw
                                 ),
                                 "done": False,
+                                _TOOL_CALL_CARD_KEY: {"call_id": card_id, "labels": labels},
                             },
                         }
                     )
 
+                recorded_before = len(agent_requests.tool_state.history)
                 result = await execute_tool_call(
                     tool_call,
                     tools_dict,
@@ -3259,17 +3310,7 @@ async def run_agent_loop(
 
                 # Emit status with tool result preview
                 tool_images.extend(result.get("images", []))
-                if event_emitter:
-                    result_content = result["content"].replace(chr(10), ' ') if result["content"] else "(empty)"
-                    await event_emitter(
-                        {
-                            "type": "status",
-                            "data": {
-                                "description": f"[{agent_name}] {tool_name} returned: {result_content}",
-                                "done": False,
-                            },
-                        }
-                    )
+                await emit_tool_result(card_id, tool_name, result["content"], recorded_before)
 
                 # Add tool result to conversation
                 current_messages.append(
@@ -3379,8 +3420,8 @@ async def run_agent_loop(
         filter_pipeline,
         copy.deepcopy(final_messages),
         tools=final_tools_param,
+        final_answer=True,
     )
-
     try:
         response = await generate_chat_completion(
             request=agent_requests.chat_request,
@@ -3443,6 +3484,7 @@ async def run_agent_loop(
                                     **tc,
                                     "function": {**tc_func, "arguments": args},
                                 }
+                                card_id = uuid.uuid4().hex
                                 if event_emitter:
                                     await event_emitter(
                                         {
@@ -3452,11 +3494,13 @@ async def run_agent_loop(
                                                     agent_name, tool_name, args
                                                 ),
                                                 "done": False,
+                                                _TOOL_CALL_CARD_KEY: {"call_id": card_id, "final_submission": True},
                                             },
                                         }
                                     )
+                                recorded_before = len(agent_requests.tool_state.history)
                                 try:
-                                    await execute_tool_call(
+                                    result = await execute_tool_call(
                                         normalized_tc,
                                         final_tools_dict,
                                         {
@@ -3472,6 +3516,10 @@ async def run_agent_loop(
                                         f"[LLMReview] final-iteration submission "
                                         f"tool exec failed: {exec_exc}"
                                     )
+                                    result = {"content": f"Error: {exec_exc}"}
+                                await emit_tool_result(
+                                    card_id, tool_name, result["content"], recorded_before, final_submission=True
+                                )
                                 # One submission is enough — the capture
                                 # box is now populated (or the call
                                 # genuinely failed). Stop here so a
@@ -3612,6 +3660,10 @@ class Tools:
             default=True,
             description="Enable image generation tools (generate_image, edit_image).",
         )
+        ENABLE_VIDEO_TOOLS: bool = Field(
+            default=True,
+            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+        )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
@@ -3627,6 +3679,10 @@ class Tools:
         ENABLE_CHAT_TOOLS: bool = Field(
             default=True,
             description="Enable chat history tools (search_chats, view_chat).",
+        )
+        ENABLE_USERS_TOOLS: bool = Field(
+            default=True,
+            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
         )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=False,
@@ -3656,8 +3712,8 @@ class Tools:
         ENABLE_TERMINAL_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable Open Terminal tools when terminal_id is available in chat "
-                "metadata (e.g., run_command, list_files, read_file, write_file, "
+                "Enable Open Terminal tools for the machine selected in the chat "
+                "(e.g., run_command, list_files, read_file, write_file, "
                 "display_file). Off by default for LLM Review: review agents "
                 "occasionally write drafts directly to disk via write_file "
                 "instead of submitting them via submit_draft/submit_review, "
@@ -3690,8 +3746,8 @@ class Tools:
         ENABLE_SUBAGENT_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable Core subagent tools (delegate_task, timer). Off by default to prevent review "
-                "agents from starting nested or scheduled work outside the review flow."
+                "Enable Core subagent tools (delegate_task, timer, send_message). Off by default to prevent review "
+                "agents from starting nested or scheduled work, or messaging other chats, outside the review flow."
             ),
         )
         ENABLE_TASK_TOOLS: bool = Field(
@@ -4043,7 +4099,7 @@ CRITICAL RULES:
 
         user = UserModel(**__user__)
         request = __request__
-        metadata = __metadata__ or {}
+        metadata = reply_citation_metadata(__metadata__)
         raw_user_valves = (__user__ or {}).get("valves", {})
         user_valves = coerce_user_valves(raw_user_valves, self.UserValves)
 
@@ -4159,8 +4215,7 @@ CRITICAL RULES:
 
         # Validate model IDs
         try:
-            available_models = await get_available_models(__request__, user)
-            available_ids = set(extract_model_ids(available_models))
+            unknown_ids, available_ids = await validate_model_ids(__request__, user, model_ids)
         except Exception as e:
             log.exception(f"Error checking available models: {e}")
             return json.dumps(
@@ -4172,7 +4227,6 @@ CRITICAL RULES:
                 ensure_ascii=False,
             )
 
-        unknown_ids = [mid for mid in model_ids if mid not in available_ids]
         if unknown_ids:
             if getattr(self.valves, "ALLOW_AI_MODEL_SELECTION", False):
                 action = "Pick model IDs from available_models or call list_models()."
@@ -4236,7 +4290,7 @@ CRITICAL RULES:
             debug=bool(getattr(self.valves, "DEBUG", False)),
         )
         if resolved_terminal_id:
-            metadata["terminal_id"] = resolved_terminal_id
+            metadata.update(machine_id=resolved_terminal_id, terminal_id=resolved_terminal_id)
 
         resolved_direct_tool_servers = await resolve_direct_tool_servers_from_request_and_metadata(
             request=request,
@@ -4451,7 +4505,7 @@ CRITICAL RULES:
                 params["__terminal_agents_md__"] = terminal_agents_md
             return params
 
-        async def prepare_member(agent_id: str):
+        async def prepare_member(agent_id: str, outputs: tuple[str, ...] | list[str] = ()):
             # Open MCP sessions in the parent task that owns final cleanup.
             # Each loop still resolves its own Arena route and filter context.
             try:
@@ -4460,6 +4514,10 @@ CRITICAL RULES:
                     request,
                     agent_model[agent_id],
                     metadata.get("filter_ids", []),
+                    user,
+                    task_route_messages(
+                        "\n".join(filter(None, (topic_text, requirements_text))), outputs
+                    ),
                 )
                 tools_dict, terminal_prompt, direct_prompts, agents_md = await ensure_tools(
                     filter_pipeline
@@ -4548,6 +4606,7 @@ CRITICAL RULES:
                         submission_tool_names={"submit_draft"},
                         filter_pipeline=filter_pipeline,
                         skills=parent_skills,
+                        display_labels=emitter.shows_tool_cards,
                     )
 
                     # Strict tool-call contract: the only authoritative
@@ -4698,6 +4757,7 @@ CRITICAL RULES:
                 await emitter.clear_reviews()
 
                 all_reviews: dict[str, dict[str, dict]] = {aid: {} for aid in agent_ids}
+                review_submissions: dict[str, list[dict]] = {aid: [] for aid in agent_ids}
                 review_counts: dict[str, int] = {aid: 0 for aid in agent_ids}
                 review_fails: dict[str, int] = {aid: 0 for aid in agent_ids}
                 review_counts_lock = asyncio.Lock()
@@ -4765,6 +4825,7 @@ CRITICAL RULES:
                             submission_tool_names={"submit_review"},
                             filter_pipeline=filter_pipeline,
                             skills=parent_skills,
+                            display_labels=emitter.shows_tool_cards,
                             send_model_custom_tools=False,
                         )
 
@@ -4811,7 +4872,14 @@ CRITICAL RULES:
                         )
 
                 prepared_reviews = [
-                    (reviewer_id, author_id, await prepare_member(reviewer_id))
+                    (
+                        reviewer_id,
+                        author_id,
+                        await prepare_member(
+                            reviewer_id,
+                            [current_drafts[author_id]["draft"]] if submitted_rounds[author_id] else [],
+                        ),
+                    )
                     for reviewer_id in agent_ids
                     for author_id in agent_ids
                     if reviewer_id != author_id
@@ -4832,6 +4900,8 @@ CRITICAL RULES:
                     )
                     normalized["reviewer"] = agents[reviewer_id]["name"]
                     all_reviews[author_id][reviewer_id] = normalized
+                    if parsed:
+                        review_submissions[author_id].append(parsed)
 
                 await emitter.emit(
                     description=f"Round {round_num}/{num_rounds}: Revision",
@@ -4905,6 +4975,7 @@ CRITICAL RULES:
                             submission_tool_names={"submit_draft"},
                             filter_pipeline=filter_pipeline,
                             skills=parent_skills,
+                            display_labels=emitter.shows_tool_cards,
                         )
 
                         # Strict tool-call contract — same rationale as
@@ -5009,7 +5080,19 @@ CRITICAL RULES:
                     finally:
                         await emitter.tick_substep(agent_state={agent_id: state})
 
-                prepared_revisions = [(aid, await prepare_member(aid)) for aid in agent_ids]
+                prepared_revisions = [
+                    (
+                        aid,
+                        await prepare_member(
+                            aid,
+                            [
+                                current_drafts[aid]["draft"] if submitted_rounds[aid] else "",
+                                *map(submitted_feedback_text, review_submissions[aid]),
+                            ],
+                        ),
+                    )
+                    for aid in agent_ids
+                ]
                 revise_results = await asyncio.gather(
                     *(revise_draft(*member) for member in prepared_revisions), return_exceptions=True
                 )
@@ -5122,6 +5205,7 @@ CRITICAL RULES:
                         agent_state={aid: "waiting" for aid in agent_ids}
                     )
 
+            no_draft = all(last_successful_round[aid] < 0 for aid in agent_ids)
             await emitter.push(
                 step=total_steps,
                 phase="Complete",
@@ -5129,7 +5213,9 @@ CRITICAL RULES:
                 agent_state={aid: "done" for aid in agent_ids},
             )
             await emitter.emit(
-                description="LLM Review Complete",
+                description="LLM Review Failed: no agent submitted an initial draft"
+                if no_draft
+                else "LLM Review Complete",
                 done=True,
             )
             # Body comes from chained_drafts so it matches
@@ -5252,6 +5338,11 @@ CRITICAL RULES:
                     for aid in agent_ids
                 ),
             }
+            if no_draft:
+                response_payload["error"] = "No agent submitted an initial draft."
+                response_payload["action"] = (
+                    "Check each agent's draft in final_drafts for the cause, then retry or use other models."
+                )
 
             return json.dumps(response_payload, ensure_ascii=False)
         except asyncio.CancelledError:

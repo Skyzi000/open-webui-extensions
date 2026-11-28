@@ -12,10 +12,12 @@ from owui_ext.shared.prompt_utils import (
 )
 from owui_ext.shared.skills import add_skills
 from owui_ext.shared.tool_execution import (
+    Any,
     ToolCallState,
-    add_approval_review,
+    add_loop_tool_call_metadata,
     input_request_lock,
     model_reviews_approval,
+    model_shows_tool_labels,
     set_approval_policy,
 )
 
@@ -122,6 +124,53 @@ def core_chat_completion(extra_params: dict):
     return send
 
 
+def core_final_answer_payload():
+    """Core's ``final_answer_payload`` where it keeps the request's tools and turns their calls off (0.13.4+), or None."""
+    try:
+        from open_webui.utils.tool_calling import final_answer_payload
+    except ImportError:
+        return None
+    probe = [{"type": "function", "function": {"name": "probe"}}]
+    if final_answer_payload({"tools": probe, "messages": []}).get("tools") != probe:
+        return None
+    return final_answer_payload
+
+
+def _is_forced_function_call(value) -> bool:
+    if isinstance(value, dict):
+        return bool(value.get("name"))
+    if isinstance(value, str):
+        return value not in {"auto", "none"}
+    return False
+
+
+def final_answer_form(final_answer_payload, form_data: dict, instruction: str) -> dict:
+    """Shape *form_data* with Core's *final_answer_payload*, asking with *instruction* as the last user message."""
+    if form_data.get("tools"):
+        shaped = final_answer_payload(form_data)
+        form_data = {key: value for key, value in form_data.items() if key not in ("tools", "tool_choice")}
+        form_data.update({key: shaped[key] for key in ("tools", "tool_choice") if key in shaped})
+        if not form_data.get("functions"):
+            form_data.pop("function_call", None)
+        elif _is_forced_function_call(form_data.get("function_call")):
+            form_data["function_call"] = "none"
+    else:
+        form_data = strip_tool_request_keys(form_data)
+        form_data["tool_choice"] = final_answer_payload(form_data)["tool_choice"]
+    form_data["messages"] = [*form_data["messages"], {"role": "user", "content": instruction}]
+    return form_data
+
+
+def strip_empty_tool_request(form_data: dict, *, final_answer: bool) -> dict:
+    if (
+        not form_data.get("tools")
+        and (final_answer or not form_data.get("functions"))
+        and core_final_answer_payload() is not None
+    ):
+        return strip_tool_request_keys(form_data)
+    return form_data
+
+
 def own_metadata(metadata: dict) -> dict:
     """Copy inherited metadata so a nested request can change it without touching its parent."""
     import copy
@@ -131,6 +180,9 @@ def own_metadata(metadata: dict) -> dict:
         # Core keeps live objects (tool callables, MCP clients) in metadata.
         if key in ("tools", "mcp_clients"):
             owned[key] = dict(value) if isinstance(value, dict) else value
+            continue
+        if key == "citation_source_ids":
+            owned[key] = value
             continue
         try:
             owned[key] = copy.deepcopy(value)
@@ -156,6 +208,8 @@ class AgentRequests:
         extra_params: dict,
         custom_tools: list = (),
         always_loaded=(),
+        *,
+        display_labels: bool = False,
     ):
         metadata = extra_params.get("__metadata__")
         metadata = own_metadata(metadata) if isinstance(metadata, dict) else {}
@@ -165,6 +219,7 @@ class AgentRequests:
         self.metadata = metadata
         self.custom_tools = list(custom_tools)
         self.always_loaded = tuple(always_loaded)
+        self.display_labels = display_labels
         self.base: dict = {}
         self.chat_request = None
         self.tool_state = ToolCallState(
@@ -207,9 +262,15 @@ class AgentRequests:
             self.tools_dict, self.extra_params, self.always_loaded, filter_tools
         )
         review = self.tool_state.review_approval and await model_reviews_approval(self.metadata)
-        if review:
-            self.tools_dict = add_approval_review(
-                self.tools_dict, self.always_loaded, self.metadata.get("tools") if deferred else None
+        labels = self.display_labels and await model_shows_tool_labels()
+        if review or labels:
+            self.tools_dict = add_loop_tool_call_metadata(
+                self.tools_dict,
+                self.always_loaded,
+                self.metadata.get("tools") if deferred else None,
+                approval=review,
+                labels=labels,
+                language=(self.metadata.get("variables") or {}).get("{{USER_LANGUAGE}}") or "English",
             )
         if not deferred:
             # As with Tool Search, leave out the tools the loop handles itself (a submission ends it).
@@ -240,7 +301,9 @@ class AgentRequests:
         self,
         filter_pipeline,
         messages: list,
-        tools=...,
+        tools: Any = ...,
+        *,
+        final_answer: bool = False,
     ) -> dict:
         """Return the loop's next request; ``tools`` replaces the loop's tools when given."""
         import copy
@@ -273,7 +336,19 @@ class AgentRequests:
             self._filter_params(),
         )
         self._sync_model_id(form_data)
-        return form_data
+        return strip_empty_tool_request(form_data, final_answer=final_answer)
+
+    async def final_form(self, filter_pipeline, messages: list, instruction: str) -> dict:
+        """Return the loop's request for its final answer, without the loop's tools where Core's ``final_answer_payload`` drops them."""
+        final_answer_payload = core_final_answer_payload()
+        if final_answer_payload is None:
+            return await self.next_form(
+                filter_pipeline, [*messages, {"role": "user", "content": instruction}], tools=None
+            )
+        form_data = await self.next_form(
+            filter_pipeline, messages, tools=... if self.tools_param else None, final_answer=True
+        )
+        return final_answer_form(final_answer_payload, form_data, instruction)
 
     def _filter_params(self) -> dict:
         return {

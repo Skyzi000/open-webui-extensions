@@ -157,6 +157,18 @@ def extract_user_skill_tags(messages: Optional[list]) -> list[str]:
     return _extract_from_system_messages(messages, _find_skill_tags_in_text)
 
 
+_MACHINE_SKILL_PREFIXES = ("machine:", "terminal:")
+
+
+def _machine_skill_prefix() -> str:
+    """The prefix of machine skill IDs: ``machine:`` from Core 0.13.5, ``terminal:`` before."""
+    try:
+        from open_webui.utils.machines import MACHINE_PREFIX
+    except ImportError:
+        return "terminal:"
+    return MACHINE_PREFIX
+
+
 def _skill_ids_in(skills: list[str]) -> set[str]:
     ids = set()
     for skill in skills:
@@ -166,7 +178,7 @@ def _skill_ids_in(skills: list[str]) -> set[str]:
         match = re.match(r'<skill (?:id="([^"]+)"|name="([^"]*)")', skill)
         if match:
             # Core inlines terminal skills without an id attribute.
-            ids.add(match.group(1) or f'terminal:{quote(match.group(2), safe="")}')
+            ids.add(match.group(1) or f'{_machine_skill_prefix()}{quote(match.group(2), safe="")}')
     return ids
 
 
@@ -183,12 +195,18 @@ async def _core_inline_skill_tags(
         from fastapi import HTTPException
         from open_webui.models.skills import Skills, get_skill_snapshot
         from open_webui.utils.skill_files import format_skill_content, skill_overview
+    except ImportError:
+        return None
+    try:
+        from open_webui.utils.machines import (
+            format_machine_skill_context as format_terminal_skill_context,
+            get_machine_skill as get_terminal_skill,
+        )
+    except ImportError:
         from open_webui.utils.terminals import (
             format_terminal_skill_context,
             get_terminal_skill,
         )
-    except ImportError:
-        return None
     from urllib.parse import unquote
 
     user = extra_params.get("__user__") or {}
@@ -196,7 +214,7 @@ async def _core_inline_skill_tags(
     context = metadata.get("chat_context") or {}
     metadata["chat_context"] = context
     skill_versions = context.setdefault("skill_versions", {})
-    db_ids = [sid for sid in skill_ids if not sid.startswith("terminal:")]
+    db_ids = [sid for sid in skill_ids if not sid.startswith(_MACHINE_SKILL_PREFIXES)]
     skills = (
         {skill.id: skill for skill in await Skills.get_skills(user_id=user.get("id"), ids=db_ids)}
         if db_ids
@@ -234,15 +252,16 @@ async def _core_inline_skill_tags(
             f'<skill id="{skill.id}" name="{skill.name}">\n'
             f"{format_skill_content(overview, skill.id, False)}{hint}\n</skill>"
         )
-    if metadata.get("terminal_id"):
+    if metadata.get("machine_id") or metadata.get("terminal_id"):
         for sid in skill_ids:
-            if not sid.startswith("terminal:"):
+            prefix = next((prefix for prefix in _MACHINE_SKILL_PREFIXES if sid.startswith(prefix)), None)
+            if prefix is None:
                 continue
             loaded = await get_terminal_skill(
                 request,
                 user,
                 metadata,
-                unquote(sid.removeprefix("terminal:")),
+                unquote(sid[len(prefix):]),
                 extra_params,
                 overview=True,
                 tools_enabled=False,
@@ -311,12 +330,22 @@ async def _add_hidden_skills(
         else set(metadata.get("skill_ids") or []) | mentioned
     )
     manifest = next((skill for skill in skills if skill.startswith(_SKILLS_MANIFEST_START)), "")
+    if manifest and _last_tool_result(messages, "list_available_skills") == manifest:
+        manifest = ""
     output = hidden_tool_result("list_available_skills", manifest) if manifest else []
     output += await preload_skills(messages, activated & _skill_ids_in(skills), view_skill)
     if not output:
         return messages
     reasoning_format = get_reasoning_format(extra_params.get("__model__") or {})
     return [*messages, *convert_output_to_messages(output, raw=True, reasoning_format=reasoning_format)]
+
+
+def _last_tool_result(messages: list, name: str) -> Optional[str]:
+    try:
+        from open_webui.utils.misc import get_last_tool_result
+    except ImportError:
+        return None
+    return get_last_tool_result(messages, name)
 
 
 def isolate_chat_context(metadata: Optional[dict]) -> dict:

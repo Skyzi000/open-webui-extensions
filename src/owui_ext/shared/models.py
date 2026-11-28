@@ -36,11 +36,7 @@ async def _models_maybe_await(value: Any) -> Any:
     return value
 
 
-async def get_available_models(
-    request: Request,
-    user: Any,
-) -> list[dict]:
-    """Return models visible to *user* with filter-type pipelines removed."""
+async def _visible_shared_models(request: Request, user: Any) -> tuple[list[dict], set[str]]:
     from open_webui.utils.models import get_all_models, get_filtered_models
 
     all_models = await get_all_models(request, refresh=False, user=user)
@@ -51,7 +47,44 @@ async def get_available_models(
             continue
         filtered.append(model)
 
-    return await _models_maybe_await(get_filtered_models(filtered, user))
+    models = await _models_maybe_await(get_filtered_models(filtered, user))
+    return models, {model["id"] for model in all_models}
+
+
+async def _include_tether_models(models: list[dict], shared: set[str], user: Any) -> list[dict]:
+    try:
+        from open_webui.routers.openai import get_tether_models
+    except ImportError:
+        return models
+    # A shared model wins its id even where this user may not open it: Core would dispatch that one unchecked.
+    return [*models, *(model for model in (await get_tether_models(user)).values() if model["id"] not in shared)]
+
+
+async def get_available_models(request: Request, user: Any) -> list[dict]:
+    """Return the models visible to *user* without its filter pipelines, the user's Tether models last."""
+    models, shared = await _visible_shared_models(request, user)
+    return await _include_tether_models(models, shared, user)
+
+
+async def validate_model_ids(request: Request, user: Any, model_ids: list[str]) -> tuple[list[str], set[str]]:
+    """Resolve requested model IDs, listing all alternatives only if an ID is unavailable."""
+    models, shared = await _visible_shared_models(request, user)
+    available_ids = set(extract_model_ids(models))
+    unknown_ids = [model_id for model_id in model_ids if model_id not in available_ids]
+    if not unknown_ids:
+        return unknown_ids, available_ids
+
+    try:
+        from open_webui.routers.openai import get_tether_model
+    except ImportError:
+        return unknown_ids, available_ids
+    for model_id in dict.fromkeys(unknown_ids):
+        if model_id not in shared and await get_tether_model(request, user, model_id):
+            available_ids.add(model_id)
+    unknown_ids = [model_id for model_id in unknown_ids if model_id not in available_ids]
+    if unknown_ids:
+        available_ids = set(extract_model_ids(await _include_tether_models(models, shared, user)))
+    return unknown_ids, available_ids
 
 
 def extract_model_ids(models: list[dict]) -> list[str]:

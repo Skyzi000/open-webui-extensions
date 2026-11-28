@@ -1,0 +1,110 @@
+"""What the running Core has, and the names it gives a chat's machine and the browser's connections."""
+
+import importlib
+import importlib.util
+import inspect
+import sys
+
+import pytest
+
+
+def make_user(role="user"):
+    from open_webui.models.users import UserModel
+
+    profile = UserModel.model_fields.get("profile_image_url")
+    return UserModel(
+        id="loop-user", email="loop@example.com", name="Loop User", role=role,
+        last_active_at=0, updated_at=0, created_at=0,
+        **({"profile_image_url": "/user.png"} if profile is not None and profile.is_required() else {}),
+    )
+
+
+def _optional_module(name):
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+def _module_exists(name):
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+machines = _optional_module("open_webui.utils.machines")
+MACHINE = "machine" if machines is not None else "terminal"
+if machines is None:
+    machines = _optional_module("open_webui.utils.terminals")
+ID_KEY = f"{MACHINE}_id"
+ID_PREFIX = f"{MACHINE}:"
+CONNECTIONS_SETTING = "machines.connections" if MACHINE == "machine" else "terminal_server.connections"
+
+_tether = _optional_module("open_webui.utils.tether")
+_HELPERS = {"tools": "get_{}_tools", "connections": "get_{}_connections", "json": "get_{}_json",
+            "agents_md": "get_{}_agents_md", "skill": "get_{}_skill"}
+
+_middleware = _optional_module("open_webui.utils.middleware")
+_process_chat_payload = getattr(_middleware, "process_chat_payload", None)
+_process_tool_result = getattr(_middleware, "process_tool_result", None)
+_get_reasoning_format = getattr(_middleware, "get_reasoning_format", None)
+_builtin = _optional_module("open_webui.tools.builtin")
+CORE_RUNS_DIRECT_TOOLS = callable(_process_tool_result) and "direct_tool" in inspect.signature(_process_tool_result).parameters
+
+needs_machines = pytest.mark.skipif(MACHINE != "machine", reason="Core before 0.13.5 has no machine_id")
+needs_direct_connections = pytest.mark.skipif(
+    not CORE_RUNS_DIRECT_TOOLS, reason="Core 0.13.4+ replaced the browser's Direct connections with Tether"
+)
+needs_no_direct_connections = pytest.mark.skipif(
+    CORE_RUNS_DIRECT_TOOLS, reason="Core before 0.13.4 still runs the browser's Direct connections"
+)
+needs_arena_models = pytest.mark.skipif(
+    not callable(_process_chat_payload) or "'arena'" not in inspect.getsource(_process_chat_payload),
+    reason="Core 0.13.5 replaced arena models with router models",
+)
+needs_router_models = pytest.mark.skipif(
+    not _module_exists("open_webui.utils.router_models"), reason="Core before 0.13.5 has no router models"
+)
+needs_tether_models = pytest.mark.skipif(
+    not hasattr(_optional_module("open_webui.routers.openai"), "get_tether_model"),
+    reason="Core before 0.13.4 lists no Tether models",
+)
+needs_send_message = pytest.mark.skipif(not hasattr(_builtin, "send_message"), reason="Core before 0.13.5 has no send_message")
+needs_video_tools = pytest.mark.skipif(not hasattr(_builtin, "generate_video"), reason="Core before 0.13.4 has no generate_video")
+needs_users_tools = pytest.mark.skipif(not hasattr(_builtin, "search_users"), reason="Core before 0.13.4 has no search_users")
+needs_visualizations = pytest.mark.skipif(
+    not hasattr(_builtin, "render_visualization"), reason="Core before 0.13.4 has no render_visualization"
+)
+needs_last_tool_result = pytest.mark.skipif(
+    not hasattr(_optional_module("open_webui.utils.misc"), "get_last_tool_result"),
+    reason="Core before 0.13.4 has no get_last_tool_result",
+)
+needs_reasoning_field = pytest.mark.skipif(
+    not callable(_get_reasoning_format) or _get_reasoning_format({"provider": "vllm"}) != "reasoning",
+    reason="Core before 0.13.5 replays no reasoning field",
+)
+
+
+def helper(kind: str) -> str:
+    """The running Core's name of its machine helper of *kind*: ``helper("json")`` is ``get_machine_json`` on 0.13.5."""
+    return _HELPERS[kind].format(MACHINE)
+
+
+def patch_core_machines(monkeypatch, **replacements):
+    """Stand in for Core's machine helpers (*tools*, *connections*, *json*, *agents_md*, *skill*) under the running Core's names."""
+    for kind, replacement in replacements.items():
+        name = helper(kind)
+        if kind == "tools":
+            module = sys.modules.get("open_webui.utils.tools") or _optional_module("open_webui.utils.tools")
+        else:
+            module = _tether if kind == "connections" else machines
+        if module is None or (kind != "tools" and not hasattr(module, name)):
+            pytest.skip(f"Core has no {name} helper")
+        # The tests/tools stub of open_webui.utils.tools starts without the name Core 0.13.5 uses.
+        monkeypatch.setattr(module, name, replacement, raising=kind != "tools" or hasattr(module, name))
+        middleware = sys.modules.get("open_webui.utils.middleware")
+        if kind == "tools" and hasattr(middleware, name):
+            monkeypatch.setattr(middleware, name, replacement)
+    if set(replacements) - {"tools", "connections"}:
+        monkeypatch.setitem(sys.modules, machines.__name__, machines)

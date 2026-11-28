@@ -50,7 +50,7 @@ _tool_execution_log = logging.getLogger("owui_ext.shared.tool_execution")
 _core_process_tool_result = None
 _INCOMPLETE_FINISH_REASONS = {"length", "content_filter", "incomplete", "failed"}
 _NOT_APPROVED = "Error: tool call was not approved."
-_REPLAYED_REASONING_KEYS = ("thinking", "reasoning_content", "reasoning_details")
+_REPLAYED_REASONING_KEYS = ("thinking", "reasoning_content", "reasoning", "reasoning_details")
 
 
 @dataclass
@@ -153,12 +153,22 @@ async def model_reviews_approval(metadata: Optional[dict]) -> bool:
     )
 
 
-def add_approval_review(tools: dict, own_tools, listed: Optional[dict]) -> dict:
-    """Add Core's ``__approval__`` argument to the loop's tools, and to the *listed* ones Tool Search returns."""
+async def model_shows_tool_labels() -> bool:
+    try:
+        from open_webui.models.config import Config
+        from open_webui.utils.tool_calling import add_tool_call_metadata  # noqa: F401
+    except ImportError:
+        return False
+    return bool(await Config.get("chat.tool_call_labels.enable", False))
+
+
+def add_loop_tool_call_metadata(
+    tools: dict, own_tools, listed: Optional[dict], *, approval: bool, labels: bool, language: str
+) -> dict:
     from open_webui.utils.tool_calling import add_tool_call_metadata
 
     reviewed = {name: tool for name, tool in tools.items() if name not in own_tools}
-    add_tool_call_metadata(reviewed, approval=True)
+    add_tool_call_metadata(reviewed, approval=approval, labels=labels, language=language)
     if isinstance(listed, dict):
         listed.update({name: reviewed[name] for name in listed if name in reviewed})
     return {**tools, **reviewed}
@@ -305,6 +315,17 @@ def order_file_events(event_emitter: Optional[Callable], metadata: Optional[dict
 
     async def emit(event_data):
         event_type = event_data.get("type") if isinstance(event_data, dict) else None
+        if event_type in ("source", "citation"):
+            task = asyncio.current_task()
+            # Nested emitters for the same reply forward within the task holding its lock.
+            if vars(lock).get("source_event_task") is task:
+                return await event_emitter(event_data)
+            async with lock:
+                vars(lock)["source_event_task"] = task
+                try:
+                    return await event_emitter(event_data)
+                finally:
+                    del vars(lock)["source_event_task"]
         if not (event_type == "files" or (event_type == "chat:message:files" and event_data.get(_ALREADY_SAVED))):
             return await event_emitter(event_data)
         data = event_data.get("data") or {}
@@ -330,11 +351,15 @@ _ALREADY_SAVED = "already_saved"
 
 
 def mark_saved_image_files(event_emitter: Optional[Callable], tool: dict, tool_name: str) -> Optional[Callable]:
-    """Mark the file list Core's image tools send after saving, so ``order_file_events`` shows the reply's current list.
+    """Mark the file list Core's image and video tools send after saving, so ``order_file_events`` shows the reply's current list.
 
     Core ignores the extra key, so an emitter without ``order_file_events`` handles the event as sent.
     """
-    if not (callable(event_emitter) and tool.get("type") == "builtin" and tool_name in ("generate_image", "edit_image")):
+    if not (
+        callable(event_emitter)
+        and tool.get("type") == "builtin"
+        and tool_name in ("generate_image", "edit_image", "generate_video")
+    ):
         return event_emitter
 
     async def emit(event_data):
@@ -371,17 +396,7 @@ def _normalize_user(user: Any) -> Any:
     return user
 
 
-async def process_tool_result(
-    *,
-    tool_function_name: str = "tool",
-    tool_type: str,
-    tool_result: Any,
-    direct_tool: bool = False,
-    request: Optional[Request] = None,
-    metadata: Optional[dict] = None,
-    user: Any = None,
-) -> tuple[Any, list, list]:
-    """Process tool result into (payload, files, embeds) using core."""
+def _core_tool_result_processor() -> Callable:
     global _core_process_tool_result
     if _core_process_tool_result is None:
         try:
@@ -393,14 +408,34 @@ async def process_tool_result(
         if not callable(fn):
             raise RuntimeError("Open WebUI process_tool_result helper is not callable")
         _core_process_tool_result = fn
+    return _core_process_tool_result
 
+
+def core_runs_direct_tools() -> bool:
+    """Whether Core still runs the tools of the browser's Direct connections, which 0.13.4 replaced with Tether."""
+    import inspect
+
+    return "direct_tool" in inspect.signature(_core_tool_result_processor()).parameters
+
+
+async def process_tool_result(
+    *,
+    tool_function_name: str = "tool",
+    tool_type: str,
+    tool_result: Any,
+    direct_tool: bool = False,
+    request: Optional[Request] = None,
+    metadata: Optional[dict] = None,
+    user: Any = None,
+) -> tuple[Any, list, list]:
+    """Process tool result into (payload, files, embeds) using core."""
     return await _maybe_await(
-        _core_process_tool_result(
+        _core_tool_result_processor()(
             request,
             tool_function_name,
             tool_result,
             tool_type,
-            direct_tool=direct_tool,
+            **({"direct_tool": direct_tool} if core_runs_direct_tools() else {}),
             metadata=metadata if isinstance(metadata, dict) else {},
             user=_normalize_user(user),
         )
@@ -457,10 +492,12 @@ def structure_terminal_file_tool_result(
     tool: dict,
     metadata: Optional[dict],
 ) -> Any:
-    """Apply Core's structured ``display_file`` result when available."""
+    """Apply Core's structured ``display_file`` result when available (named for terminals before Core 0.13.5)."""
     from open_webui.utils import middleware as middleware_utils
 
-    builder = getattr(middleware_utils, "build_terminal_file_tool_result", None)
+    builder = getattr(middleware_utils, "build_machine_file_tool_result", None) or getattr(
+        middleware_utils, "build_terminal_file_tool_result", None
+    )
     if not callable(builder):
         return tool_result
     structured_result = builder(
@@ -491,7 +528,7 @@ async def execute_direct_tool_call(
             "type": "execute:tool",
             "data": {
                 "id": str(uuid.uuid4()),
-                "name": tool_function_name,
+                "name": tool.get("original_name") or tool_function_name,
                 "params": tool_function_params,
                 "server": tool.get("server", {}),
                 "session_id": session_id,
@@ -595,6 +632,65 @@ async def emit_terminal_tool_event(
         )
 
 
+def reply_citation_metadata(metadata: Optional[dict]) -> dict:
+    if metadata is None:
+        return {}
+    try:
+        from open_webui.utils.middleware import get_citation_ids
+    except ImportError:
+        return metadata
+    if callable(get_citation_ids):
+        metadata.setdefault("citation_source_ids", {})
+    return metadata
+
+
+async def cite_tool_result(
+    name: str,
+    params: dict,
+    result: str,
+    tool: dict,
+    extra_params: dict,
+    event_emitter: Optional[Callable],
+) -> str:
+    """Show *result*'s citation sources and return what the model reads, numbered in the reply's sequence on Core 0.13.5+."""
+    from open_webui.utils import middleware
+
+    metadata = extra_params.get("__metadata__")
+    try:
+        if hasattr(middleware, "get_citation_ids") and isinstance(metadata, dict):
+            from open_webui.utils.misc import get_last_user_message
+
+            model = extra_params.get("__model__") or {}
+            if not (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get("citations", True):
+                source_ids = metadata.setdefault("citation_source_ids", {})
+                for source in middleware.get_citation_source_from_tool_result(name, params, result, tool.get("tool_id", "")):
+                    middleware.get_citation_ids(source, source_ids)
+                    if event_emitter:
+                        await event_emitter({"type": "source", "data": source})
+                return middleware.tool_result_content(result)
+            return await middleware.tool_result_with_citations(
+                name,
+                params,
+                result,
+                tool,
+                model,
+                metadata.setdefault("citation_source_ids", {}),
+                get_last_user_message(extra_params.get("__messages__") or []),
+                event_emitter,
+            )
+        if event_emitter:
+            for source in middleware.get_citation_source_from_tool_result(
+                tool_name=name,
+                tool_params=params,
+                tool_result=result,
+                tool_id=tool.get("tool_id", ""),
+            ):
+                await event_emitter({"type": "source", "data": source})
+    except Exception as exc:
+        _tool_execution_log.warning(f"Error extracting citation sources from {name}: {exc}")
+    return result
+
+
 def filter_tool_arguments(tool: dict, arguments: dict) -> dict:
     """Keep the *arguments* *tool*'s spec lists, as Core does; MCP servers validate their own."""
     if tool.get("type") == "mcp":
@@ -662,6 +758,9 @@ def assistant_turn(message: dict, content: Any, tool_calls: Optional[list], extr
     )
     if replayed:
         turn.update({key: replayed[0][key] for key in _REPLAYED_REASONING_KEYS if key in replayed[0]})
+        # Core 0.13.4+ sends a tool-call-only turn without text as null content.
+        if tool_calls and not content and replayed[0].get("content") is None:
+            turn["content"] = None
     return turn
 
 
@@ -699,6 +798,24 @@ def quote_arguments_core_raises_on(function: dict) -> None:
         pass
     except TypeError:
         function["arguments"] = json.dumps(function["arguments"])
+
+
+def tool_call_labels(tool: Optional[dict], arguments: Any) -> Optional[dict]:
+    """The running and completed labels a model gave a call of *tool*, as Core 0.13.1+ reads them."""
+    calling = _core_tool_calling()
+    if calling is None or not isinstance(tool, dict) or not tool.get("display_labels"):
+        return None
+    item: dict[str, Any] = {"name": "", "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)}
+    quote_arguments_core_raises_on(item)
+    if calling.prepare_tool_call(item, tool.get("spec", {}).get("parameters"), display_labels=True):
+        return None
+    return item.get("display_labels")
+
+
+def tool_call_failed(state: Optional[ToolCallState], recorded_before: int, content: Any) -> bool:
+    """Whether Core shows a finished call as failed: a call it recorded failed, or a result reading as an error."""
+    recorded = state.history[recorded_before:] if state is not None else []
+    return any(item.get("status") == "failed" for item in recorded) or _is_tool_result_error(content)
 
 
 def _record_call(state: Optional[ToolCallState], item: dict) -> Optional[str]:
@@ -985,23 +1102,15 @@ async def _execute_single_call(
         except Exception:
             tool_result = str(tool_result)
 
-    if event_emitter and tool_result and tool_function_name in CITATION_TOOLS:
-        try:
-            from open_webui.utils.middleware import get_citation_source_from_tool_result
-
-            tool_id = tools_dict.get(tool_function_name, {}).get("tool_id", "")
-            citation_sources = get_citation_source_from_tool_result(
-                tool_name=tool_function_name,
-                tool_params=tool_function_params,
-                tool_result=tool_result,
-                tool_id=tool_id,
-            )
-            for source in citation_sources:
-                await event_emitter({"type": "source", "data": source})
-        except Exception as exc:
-            _tool_execution_log.warning(
-                f"Error extracting citation sources from {tool_function_name}: {exc}"
-            )
+    if tool_result and tool_function_name in CITATION_TOOLS:
+        tool_result = await cite_tool_result(
+            tool_function_name,
+            tool_function_params,
+            tool_result,
+            tools_dict.get(tool_function_name, {}),
+            extra_params,
+            event_emitter,
+        )
 
     if tool_result_images and not vision:
         tool_result += "\n[image]" * len(tool_result_images)

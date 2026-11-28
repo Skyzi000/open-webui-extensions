@@ -2,7 +2,7 @@
 title: Multi Model Council
 description: Run a multi-model council decision with majority vote. Each council member operates independently, can use tools (web search, knowledge bases, etc.) for analysis, and returns their vote with reasoning.
 author: https://github.com/skyzi000
-version: 0.1.33
+version: 0.1.34
 license: MIT
 required_open_webui_version: 0.7.0
 """
@@ -24,9 +24,9 @@ from owui_ext.shared.agent_requests import (
 )
 from owui_ext.shared.completion_response import format_chat_completion_error
 from owui_ext.shared.event_emitter import EventEmitter
-from owui_ext.shared.inlet_filters import isolate_tool_request, resolve_model_filter_pipeline
+from owui_ext.shared.inlet_filters import isolate_tool_request, resolve_model_filter_pipeline, task_route_messages
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients
-from owui_ext.shared.models import extract_model_ids, get_available_models
+from owui_ext.shared.models import extract_model_ids, get_available_models, validate_model_ids
 from owui_ext.shared.parsing import normalize_text, safe_json_loads
 from owui_ext.shared.prompt_utils import (
     model_custom_tools,
@@ -48,6 +48,7 @@ from owui_ext.shared.tool_execution import (
     final_answer_instruction,
     order_file_events,
     process_tool_result,
+    reply_citation_metadata,
     take_tool_calls,
 )
 from owui_ext.shared.tool_loader import build_tools_dict
@@ -219,6 +220,8 @@ async def run_agent_loop(
             request,
             model_id,
             extra_params.get("__metadata__", {}).get("filter_ids", []),
+            user_obj,
+            messages,
         )
 
     agent_requests = AgentRequests(
@@ -275,20 +278,20 @@ async def run_agent_loop(
             )
         except Exception as exc:
             log.exception(f"Error in council agent completion: {exc}")
-            return f"Error during council agent execution: {exc}"
+            raise RuntimeError(f"Error during council agent execution: {exc}") from exc
 
         error_msg = format_chat_completion_error(response)
         if error_msg is not None:
-            return error_msg
+            raise RuntimeError(error_msg)
 
         if isinstance(response, dict):
             choices = response.get("choices", [])
             if not isinstance(choices, list) or not choices:
-                return "No response from model"
+                raise RuntimeError("No response from model")
 
             first_choice = choices[0]
             if not isinstance(first_choice, dict):
-                return "Unexpected response format"
+                raise RuntimeError("Unexpected response format")
 
             message = first_choice.get("message", {})
             if not isinstance(message, dict):
@@ -426,19 +429,13 @@ async def run_agent_loop(
             }
         )
 
-    form_data = await agent_requests.next_form(
+    form_data = await agent_requests.final_form(
         filter_pipeline,
-        copy.deepcopy(current_messages)
-        + [
-            {
-                "role": "user",
-                "content": final_answer_instruction(
-                    agent_requests.tool_state,
-                    "Maximum tool iterations reached. Provide your final answer based on gathered information.",
-                ),
-            }
-        ],
-        tools=None,
+        copy.deepcopy(current_messages),
+        final_answer_instruction(
+            agent_requests.tool_state,
+            "Maximum tool iterations reached. Provide your final answer based on gathered information.",
+        ),
     )
 
     try:
@@ -448,19 +445,20 @@ async def run_agent_loop(
             user=user_obj,
             bypass_filter=True,
         )
-        error_msg = format_chat_completion_error(response)
-        if error_msg is not None:
-            return error_msg
-        if isinstance(response, dict):
-            choices = response.get("choices", [])
-            if isinstance(choices, list) and choices:
-                first_choice = choices[0]
-                if isinstance(first_choice, dict):
-                    message = first_choice.get("message", {})
-                    if isinstance(message, dict):
-                        return message.get("content", "")
     except Exception as exc:
         log.exception(f"Error getting final council agent response: {exc}")
+        raise RuntimeError(f"Error during council agent execution: {exc}") from exc
+    error_msg = format_chat_completion_error(response)
+    if error_msg is not None:
+        raise RuntimeError(error_msg)
+    if isinstance(response, dict):
+        choices = response.get("choices", [])
+        if isinstance(choices, list) and choices:
+            first_choice = choices[0]
+            if isinstance(first_choice, dict):
+                message = first_choice.get("message", {})
+                if isinstance(message, dict):
+                    return message.get("content", "")
 
     if agent_requests.tool_state.stop_reason:
         return "Council agent stopped using tools without providing a final response."
@@ -519,6 +517,10 @@ class Tools:
             default=True,
             description="Enable image generation tools (generate_image, edit_image).",
         )
+        ENABLE_VIDEO_TOOLS: bool = Field(
+            default=True,
+            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+        )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
@@ -535,6 +537,10 @@ class Tools:
             default=True,
             description="Enable chat history tools (search_chats, view_chat).",
         )
+        ENABLE_USERS_TOOLS: bool = Field(
+            default=True,
+            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
+        )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=True,
             description="Enable memory tools (search_memories, add_memory, replace_memory_content).",
@@ -550,7 +556,7 @@ class Tools:
         ENABLE_TERMINAL_TOOLS: bool = Field(
             default=True,
             description=(
-                "Enable Open Terminal tools when terminal_id is available in chat metadata "
+                "Enable Open Terminal tools for the machine selected in the chat "
                 "(e.g., run_command, list_files, read_file, write_file, display_file)."
             ),
         )
@@ -592,9 +598,10 @@ class Tools:
         ENABLE_SUBAGENT_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable Core subagent tools (delegate_task, timer). Off by default because delegated "
+                "Enable Core subagent tools (delegate_task, timer, send_message). Off by default because delegated "
                 "sub-agents use the parent conversation's tools rather than this agent's restrictions, "
-                "and timer can schedule future work for the parent chat."
+                "timer can schedule future work for the parent chat, and send_message (Open WebUI 0.13.5+) "
+                "can post to the user's other chats and start replies there."
             ),
         )
         ENABLE_TASK_TOOLS: bool = Field(
@@ -756,7 +763,8 @@ CRITICAL RULES:
         :return: JSON string with:
         - decision: "A" | "B" | "tie" | "no_decision"
         - vote_tally: {"A": n, "B": n, "abstain": n}
-        - members: per-model outputs
+        - members: per-model outputs; a member that failed to run counts as an abstention and has an "error" naming the cause
+        - error: With an action and the members, instead of the above, when every member failed
         """
         __event_emitter__ = order_file_events(__event_emitter__, __metadata__, __request__)
         emitter = EventEmitter(__event_emitter__)
@@ -782,7 +790,7 @@ CRITICAL RULES:
         from open_webui.models.users import UserModel
         user = UserModel(**__user__)
         request = __request__
-        metadata = __metadata__ or {}
+        metadata = reply_citation_metadata(__metadata__)
         raw_user_valves = (__user__ or {}).get("valves", {})
         user_valves = coerce_user_valves(raw_user_valves, self.UserValves)
         resolved_terminal_id = ""
@@ -854,8 +862,7 @@ CRITICAL RULES:
 
         # Validate model IDs before execution
         try:
-            available_models = await get_available_models(__request__, user)
-            available_ids = set(extract_model_ids(available_models))
+            unknown_ids, available_ids = await validate_model_ids(__request__, user, model_ids)
         except Exception as exc:
             log.exception(f"Error checking available models: {exc}")
             return json.dumps(
@@ -867,7 +874,6 @@ CRITICAL RULES:
                 ensure_ascii=False,
             )
 
-        unknown_ids = [mid for mid in model_ids if mid not in available_ids]
         if unknown_ids:
             return json.dumps(
                 {
@@ -886,7 +892,7 @@ CRITICAL RULES:
                 debug=bool(getattr(self.valves, "DEBUG", False)),
             )
             if resolved_terminal_id:
-                metadata["terminal_id"] = resolved_terminal_id
+                metadata.update(machine_id=resolved_terminal_id, terminal_id=resolved_terminal_id)
 
         resolved_direct_tool_servers = await resolve_direct_tool_servers_from_request_and_metadata(
             request=request,
@@ -961,6 +967,8 @@ CRITICAL RULES:
                 request,
                 member_model_id,
                 metadata.get("filter_ids", []),
+                user,
+                task_route_messages("\n".join(filter(None, (prop, prereq, opt_a, opt_b)))),
             )
             member_model = filter_pipeline["model"]
 
@@ -1041,17 +1049,25 @@ CRITICAL RULES:
 
         members: Dict[str, dict] = {}
         raw_outputs: Dict[str, str] = {}
+        failures: Dict[str, str] = {}
 
         for idx, result in enumerate(results):
             model_id = model_ids[idx] if idx < len(model_ids) else "unknown"
             if isinstance(result, BaseException):
                 log.exception(f"Council member failed ({model_id}): {result}")
-                members[model_id] = normalize_member_result(
-                    None,
-                    f"Execution failed: {truncate_text(str(result), 180)}",
-                )
+                cause = truncate_text(str(result), 180)
+                failures[model_id] = cause
+                members[model_id] = {
+                    **normalize_member_result(None, f"Execution failed: {cause}"),
+                    "error": cause,
+                }
                 if self.valves.DEBUG:
                     raw_outputs[model_id] = f"Error: {result}"
+                await emitter.emit(
+                    description=truncate_status(
+                        f"[{model_id}] Failed: {cause}", self.valves.STATUS_TRUNCATE_CHARS
+                    )
+                )
                 continue
 
             member_id, content, parsed = result
@@ -1083,9 +1099,30 @@ CRITICAL RULES:
         tally = compute_vote_tally(votes)
         decision = decide_majority(tally)
 
+        if len(failures) == len(model_ids):
+            causes = "; ".join(dict.fromkeys(failures.values()))
+            await emitter.emit(
+                description=truncate_status(
+                    f"Council Failed: all {len(model_ids)} members failed ({causes})",
+                    self.valves.STATUS_TRUNCATE_CHARS,
+                ),
+                status="error",
+                done=True,
+            )
+            return json.dumps(
+                {
+                    "error": "All council members failed.",
+                    "members": members,
+                    "action": "Check each member's error, then retry or use other models.",
+                },
+                ensure_ascii=False,
+            )
+
+        failed_members = [model_id for model_id in model_ids if model_id in failures]
         decision_text = opt_a if decision == "A" else opt_b if decision == "B" else decision
         await emitter.emit(
-            description=f"Council Complete: {decision_text}",
+            description=f"Council Complete: {decision_text}"
+            + (f" ({', '.join(failed_members)} failed)" if failed_members else ""),
             status="complete",
             done=True,
         )

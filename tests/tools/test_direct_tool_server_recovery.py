@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from core_features import needs_direct_connections
 
 import sub_agent
 
@@ -84,6 +85,7 @@ async def catalogue(metadata, event_caller):
     return catalogue
 
 
+@needs_direct_connections
 @pytest.mark.parametrize("session_id", ["browser", None])
 @pytest.mark.parametrize("connected", [True, False])
 @pytest.mark.parametrize("is_terminal", [True, False])

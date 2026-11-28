@@ -7,12 +7,12 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from core_features import ID_KEY, machines, patch_core_machines
 
 import llm_review
 import magi_decision_support
 import multi_model_council
 import sub_agent
-from open_webui.utils import terminals as core_terminals
 
 
 AGENTS_MD = "# AGENTS.md\n\nFollow the project conventions."
@@ -23,11 +23,10 @@ MESSAGES = [
 
 
 async def test_agents_read_cancellation_does_not_open_mcp_clients(monkeypatch):
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", core_terminals)
-    monkeypatch.setattr(core_terminals, "get_terminal_agents_md", AsyncMock(side_effect=asyncio.CancelledError))
+    patch_core_machines(monkeypatch, agents_md=AsyncMock(side_effect=asyncio.CancelledError))
     mcp = AsyncMock(return_value=({}, {}))
     monkeypatch.setattr(sub_agent, "resolve_mcp_tools", mcp)
-    metadata = {"terminal_id": "terminal"}
+    metadata = {ID_KEY: "terminal"}
     with pytest.raises(asyncio.CancelledError):
         await sub_agent.build_tools_dict(
             request=SimpleNamespace(), model={}, metadata=metadata,
@@ -44,7 +43,7 @@ async def test_agents_read_cancellation_does_not_open_mcp_clients(monkeypatch):
     "module", [sub_agent, llm_review, magi_decision_support, multi_model_council]
 )
 async def test_agents_md_is_once_before_task_in_initial_and_final_request(monkeypatch, module):
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", core_terminals)
+    monkeypatch.setitem(sys.modules, machines.__name__, machines)
     calls = []
 
     async def completion(**kwargs):
@@ -79,8 +78,10 @@ async def test_agents_md_is_once_before_task_in_initial_and_final_request(monkey
         result = await sub_agent.run_sub_agent_loop(**kwargs)
     else:
         if module is llm_review:
+            from open_webui.models.users import UserModel
+
             kwargs["filter_pipeline"] = await module.resolve_model_filter_pipeline(
-                False, kwargs["request"], "model", []
+                False, kwargs["request"], "model", [], UserModel(**kwargs["user"]), messages
             )
             monkeypatch.setattr(
                 module, "resolve_model_filter_pipeline",
@@ -112,7 +113,7 @@ def test_compaction_keeps_agents_md_and_the_task_however_filters_left_them(agent
 
 
 def test_older_core_without_agents_helper_keeps_original_messages(monkeypatch):
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", ModuleType("open_webui.utils.terminals"))
+    monkeypatch.setitem(sys.modules, machines.__name__, ModuleType(machines.__name__))
     body = sub_agent._append_tool_server_prompts(
         {"messages": copy.deepcopy(MESSAGES)}, {"__terminal_agents_md__": AGENTS_MD}
     )
@@ -120,7 +121,7 @@ def test_older_core_without_agents_helper_keeps_original_messages(monkeypatch):
 
 
 async def test_sub_agent_full_estimate_includes_agents_as_user_instructions(monkeypatch):
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", core_terminals)
+    monkeypatch.setitem(sys.modules, machines.__name__, machines)
     run = sub_agent._LoopRunState(
         compaction=sub_agent.LoopCompactionOptions(),
         large_results=sub_agent.LargeToolResultOptions(mode="raw"),
@@ -164,7 +165,7 @@ async def test_review_reuses_agents_md_across_cached_compose_review_and_revise(m
 
     monkeypatch.setattr(llm_review, "build_tools_dict", load_tools)
     monkeypatch.setattr(llm_review, "run_agent_loop", run_loop)
-    monkeypatch.setattr(llm_review, "get_available_models", AsyncMock(return_value=[{"id": "model"}]))
+    monkeypatch.setattr(llm_review, "_visible_shared_models", AsyncMock(return_value=([{"id": "model"}], {"model"})))
     request = SimpleNamespace(
         app=SimpleNamespace(state=SimpleNamespace(MODELS={"model": {"id": "model"}})),
         body=AsyncMock(return_value=b"{}"),
@@ -190,7 +191,6 @@ async def test_review_loads_terminal_context_for_each_effective_route(
     monkeypatch, route, terminal_allowed
 ):
     from open_webui.models.config import Config
-    import open_webui.utils.tools as core_tools
 
     def model(model_id, allowed):
         return {"id": model_id, "info": {"meta": {"capabilities": {"terminal": allowed}}}}
@@ -258,16 +258,12 @@ async def test_review_loads_terminal_context_for_each_effective_route(
 
     chat = ModuleType("open_webui.utils.chat")
     chat.generate_chat_completion = completion
-    terminals = ModuleType("open_webui.utils.terminals")
-    terminals.get_terminal_agents_md = agents_md
-    terminals.add_terminal_agents_md = core_terminals.add_terminal_agents_md
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", chat)
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", terminals)
     monkeypatch.setattr(Config, "get", staticmethod(config_get))
-    monkeypatch.setattr(core_tools, "get_terminal_tools", terminal_tools)
+    patch_core_machines(monkeypatch, tools=terminal_tools, agents_md=agents_md)
     monkeypatch.setattr(resolve.__globals__["random"], "choice", choose)
     monkeypatch.setattr(llm_review, "resolve_model_filter_pipeline", resolve_once)
-    monkeypatch.setattr(llm_review, "get_available_models", AsyncMock(return_value=[{"id": "route"}]))
+    monkeypatch.setattr(llm_review, "_visible_shared_models", AsyncMock(return_value=([{"id": "route"}], {"route"})))
     tool = llm_review.Tools()
     tool.valves.DEFAULT_MODELS = "route"
     tool.valves.APPLY_INLET_FILTERS = False
@@ -275,7 +271,7 @@ async def test_review_loads_terminal_context_for_each_effective_route(
     await tool.llm_review(
         topic="Write the draft", __request__=request, __model__={"id": "route"},
         __user__={"id": "u1", "role": "user", "valves": {"ROUNDS": 1, "RICH_PROGRESS": False}},
-        __metadata__={"terminal_id": "terminal-1"},
+        __metadata__={ID_KEY: "terminal-1"},
     )
 
     assert len(requests) == len(pipelines) == 12  # 3 compose + 6 review + 3 revise

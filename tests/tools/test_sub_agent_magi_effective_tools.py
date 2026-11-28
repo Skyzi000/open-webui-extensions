@@ -8,10 +8,10 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from core_features import ID_KEY, patch_core_machines
 
 import magi_decision_support
 import sub_agent
-from open_webui.utils import terminals as core_terminals
 
 
 def model(model_id, terminal):
@@ -51,7 +51,7 @@ async def test_effective_route_controls_loading_and_every_provider_request(
         state=SimpleNamespace(direct=route == "direct", model=effective),
         body=AsyncMock(return_value=b"{}"),
     )
-    metadata = {"terminal_id": "terminal", "tool_ids": ["regular"], "filter_ids": []}
+    metadata = {ID_KEY: "terminal", "tool_ids": ["regular"], "filter_ids": []}
     original_metadata = copy.deepcopy(metadata)
     loaded_models, terminal_models, agents_models, payloads = [], [], [], []
     selections = []
@@ -96,14 +96,13 @@ async def test_effective_route_controls_loading_and_every_provider_request(
     tool_utils = ModuleType("open_webui.utils.tools")
     tool_utils.get_tools = get_tools
     tool_utils.get_builtin_tools = get_builtin_tools
-    tool_utils.get_terminal_tools = get_terminal_tools
     tool_utils.get_updated_tool_function = lambda function, extra_params: function
     chat = ModuleType("open_webui.utils.chat")
     chat.generate_chat_completion = completion
     monkeypatch.setitem(sys.modules, "open_webui.utils.tools", tool_utils)
+    monkeypatch.setattr(sys.modules["open_webui.utils"], "tools", tool_utils, raising=False)
     monkeypatch.setitem(sys.modules, "open_webui.utils.chat", chat)
-    monkeypatch.setitem(sys.modules, "open_webui.utils.terminals", core_terminals)
-    monkeypatch.setattr(core_terminals, "get_terminal_agents_md", get_agents)
+    patch_core_machines(monkeypatch, tools=get_terminal_tools, agents_md=get_agents)
     monkeypatch.setattr(Config, "get", staticmethod(config_get))
     monkeypatch.setattr(magi_decision_support, "generate_single_completion", AsyncMock(return_value="Summary"))
     tool = module.Tools()
@@ -273,8 +272,20 @@ async def test_branches_keep_separate_arena_routes_and_close_mcp_after_setup_fai
     tool = module.Tools()
     tool.valves.APPLY_INLET_FILTERS = False
     metadata = {"filter_ids": []}
-    with pytest.raises(RuntimeError, match="Skill setup failed"):
-        await invoke(tool, mode, request, arena, metadata, mock_user)
+    loop = AsyncMock(return_value='{"vote": "A"}')
+    monkeypatch.setattr(module, "run_sub_agent_loop" if mode == "parallel" else "run_agent_loop", loop)
+    result = json.loads(await invoke(tool, mode, request, arena, metadata, mock_user))
+    if mode == "parallel":
+        assert [item["description"] for item in result["results"]] == ["Task 0", "Task 1"]
+        assert result["results"][0]["result"] == '{"vote": "A"}'
+        assert result["results"][1]["error"] == "Skill setup failed"
+    else:
+        assert set(result["agents"]) == {"MELCHIOR", "BALTHASAR", "CASPER"}
+        assert result["agents"]["BALTHASAR"] == {
+            "vote": "abstain", "error": "Skill setup failed", "benefits": [], "risks": [], "sources": [],
+        }
+        assert result["vote_tally"] == {"A": 2, "B": 0, "abstain": 1}
+    assert loop.await_count == (1 if mode == "parallel" else 2)
 
     expected = [allowed, denied]
     assert [entry[0] for entry in loaded] == expected

@@ -307,6 +307,8 @@ def test_response_usage_extracts_dict_only() -> None:
     assert m.response_usage({"usage": {"prompt_tokens": 3}}) == {"prompt_tokens": 3}
     assert m.response_usage({"usage": None}) is None
     assert m.response_usage("nope") is None
+    assert m.response_usage({"timings": {"prompt_n": 3, "cache_n": 1}}) == {"prompt_n": 3, "cache_n": 1}
+    assert m.response_usage({"usage": {}, "timings": {}}) is None
 
 
 # ---------------------------------------------------------------------------
