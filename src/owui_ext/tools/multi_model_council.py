@@ -2,7 +2,7 @@
 title: Multi Model Council
 description: Run a multi-model council decision with majority vote. Each council member operates independently, can use tools (web search, knowledge bases, etc.) for analysis, and returns their vote with reasoning.
 author: https://github.com/skyzi000
-version: 0.1.36
+version: 0.1.37
 license: MIT
 required_open_webui_version: 0.7.0
 """
@@ -25,7 +25,7 @@ from owui_ext.shared.completion_response import format_chat_completion_error
 from owui_ext.shared.event_emitter import EventEmitter
 from owui_ext.shared.inlet_filters import isolate_tool_request, resolve_model_filter_pipeline, task_route_messages
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients
-from owui_ext.shared.models import extract_model_ids, get_available_models, validate_model_ids
+from owui_ext.shared.models import check_resolved_model_access, extract_model_ids, get_available_models, validate_model_ids
 from owui_ext.shared.parsing import normalize_text, safe_json_loads
 from owui_ext.shared.prompt_utils import (
     model_custom_tools,
@@ -949,6 +949,7 @@ CRITICAL RULES:
                 task_route_messages("\n".join(filter(None, (prop, prereq, opt_a, opt_b)))),
             )
             member_model = filter_pipeline["model"]
+            await check_resolved_model_access(request, member_model_id, member_model, user)
 
             member_metadata = {**isolate_chat_context(metadata), "model_id": filter_pipeline["model_id"]}
             member_extra_params = {

@@ -16,7 +16,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from core_features import (
-    CONNECTIONS_SETTING, ID_KEY, ID_PREFIX, helper, machines, make_user, needs_arena_models, needs_direct_connections,
+    CONNECTIONS_SETTING, CORE_PRE_RESOLVES_ARENA, ID_KEY, ID_PREFIX, helper, machines, make_user,
+    needs_arena_models, needs_direct_connections, needs_legacy_arena_access,
     needs_builtin_native_gate, needs_builtin_note_gate, needs_builtin_session_gate,
     needs_last_tool_result, needs_machines, needs_no_direct_connections, needs_reasoning_field, needs_router_models,
     needs_send_message, needs_tether_models, needs_users_tools, needs_video_tools, needs_visualizations,
@@ -4595,31 +4596,161 @@ async def test_llm_review_reports_failure_only_when_no_agent_submits_an_initial_
 
 
 @needs_router_models
+@pytest.mark.parametrize("bypass", [False, True])
 @pytest.mark.parametrize("entry", ENTRIES)
-async def test_no_agent_refuses_a_routed_target_the_user_cannot_open(monkeypatch, entry):
+async def test_only_council_and_review_refuse_a_routed_target_the_user_cannot_open(monkeypatch, entry, bypass):
+    from open_webui import env
+    from open_webui.models.models import ModelForm, Models
+
+    monkeypatch.setattr(env, "BYPASS_MODEL_ACCESS_CONTROL", bypass)
     router, router_config = router_model("router", "left")
-    valves, entry_kwargs = configured_with(entry, "router", *(["plain"] if entry == "multi_model_council" else []))
-    results = []
+    peer = "router-access-peer"
+    models = {"router": router, **PLAIN_MODELS}
+    if entry in ("multi_model_council", "llm_review"):
+        peer = f"{peer}-{entry}-{bypass}"
+        await Models.insert_new_model(ModelForm(id=peer, name=peer, meta={}, params={}), "loop-user")
+        models[peer] = {**PLAIN_MODELS["plain"], "id": peer}
+    peers = {"multi_model_council": [peer], "llm_review": [peer, peer]}
+    valves, entry_kwargs = configured_with(entry, "router", *peers.get(entry, []))
+    results, statuses = [], []
 
     sent, _, _ = await run_entry(
         monkeypatch, entry, answer, role="user", valves=valves, entry_kwargs=entry_kwargs,
-        settings={"router.models": [router_config]}, extra_models={"router": router, **PLAIN_MODELS},
+        event_emitter=collect_statuses(statuses),
+        settings={"router.models": [router_config]}, extra_models=models,
         results=results, skill_context="",
     )
 
-    assert "Model not found" not in results[0]
-    assert "left" in {body["model"] for body in sent}
-    if entry == "magi_decision_support":
-        decided = json.loads(results[0])
-        assert decided["decision"] == "A" and decided["vote_tally"] == {"A": 3, "B": 0, "abstain": 0}
-        assert any(body["metadata"].get("task") == "magi_arbitrator" for body in sent)
-    elif entry == "parallel_sub_agents":
-        [done] = json.loads(results[0])["results"]
-        assert done["description"] == "Task" and "result" in done and "error" not in done
-    elif entry == "multi_model_council":
-        assert json.loads(results[0])["members"]["router"]["vote"] == "A"
-    elif entry == "llm_review":
-        assert json.loads(results[0])["final_drafts"]["router"]["last_phase_outcome"] != "failed"
+    if bypass or entry not in ("multi_model_council", "llm_review"):
+        assert "Model not found" not in results[0]
+        assert "left" in {body["model"] for body in sent}
+        assert {body["model"] for body in sent} <= {"left", peer}
+        if entry == "magi_decision_support":
+            decided = json.loads(results[0])
+            assert decided["decision"] == "A" and decided["vote_tally"] == {"A": 3, "B": 0, "abstain": 0}
+            assert any(body["metadata"].get("task") == "magi_arbitrator" for body in sent)
+        elif entry == "parallel_sub_agents":
+            [done] = json.loads(results[0])["results"]
+            assert done["description"] == "Task" and "result" in done and "error" not in done
+        elif entry == "multi_model_council":
+            assert json.loads(results[0])["members"]["router"]["vote"] == "A"
+        elif entry == "llm_review":
+            assert json.loads(results[0])["final_drafts"]["router"]["last_phase_outcome"] != "failed"
+        return
+    assert all(body["model"] not in ("left", "right") for body in sent)
+    assert "Model not found" in results[0]
+    if entry == "multi_model_council":
+        members = json.loads(results[0])["members"]
+        assert members["router"]["vote"] == "abstain" and members["router"]["error"] == "Model not found"
+        assert members[peer]["vote"] == "A" and "error" not in members[peer]
+        assert failure_lines(statuses) == ["[router] Failed: Model not found"]
+    else:
+        drafts = json.loads(results[0])["final_drafts"]
+        assert drafts["router"]["last_phase_outcome"] == "failed"
+        assert any(draft["last_phase_outcome"] != "failed" for key, draft in drafts.items() if key != "router")
+
+
+@pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
+@pytest.mark.parametrize("case", ["base-denied", "direct-denied", "admin", "allowed", "bypass"])
+async def test_council_and_review_check_target_model_access(monkeypatch, entry, case):
+    from open_webui import env
+    from open_webui.models.models import ModelForm, Models
+    from open_webui.utils import models as core_models
+
+    target, peer, base_id = (f"{entry}-{case}-{name}" for name in ("target", "peer", "base"))
+    await Models.insert_new_model(ModelForm(id=base_id, name=base_id, meta={}, params={}), "other-user")
+    await Models.insert_new_model(
+        ModelForm(id=target, name=target, meta={}, params={},
+                  base_model_id=base_id if case in ("base-denied", "admin") else None),
+        "other-user" if case in ("direct-denied", "bypass") else "loop-user",
+    )
+    await Models.insert_new_model(ModelForm(id=peer, name=peer, meta={}, params={}), "loop-user")
+    checks = []
+    check_access = core_models.check_model_access
+
+    def record_access(user, model, *args, **kwargs):
+        checks.append(model["id"])
+        return check_access(user, model, *args, **kwargs)
+
+    monkeypatch.setattr(core_models, "check_model_access", record_access)
+    monkeypatch.setattr(env, "BYPASS_MODEL_ACCESS_CONTROL", case == "bypass")
+    valves, entry_kwargs = configured_with(entry, target, peer, *([peer] if entry == "llm_review" else []))
+    models = {model_id: {**PLAIN_MODELS["plain"], "id": model_id} for model_id in (target, peer)}
+    results, statuses = [], []
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, role="admin" if case == "admin" else "user",
+        valves=valves, entry_kwargs=entry_kwargs, extra_models=models, results=results,
+        event_emitter=collect_statuses(statuses),
+    )
+
+    dispatched = {body["model"] for body in sent}
+    assert peer in dispatched
+    if case == "direct-denied" or (case == "base-denied" and hasattr(core_models, "has_base_model_access")):
+        assert target not in dispatched
+        result = json.loads(results[0])
+        if entry == "multi_model_council":
+            assert result["members"][target]["vote"] == "abstain"
+            assert result["members"][target]["error"] == "Model not found"
+        else:
+            assert result["final_drafts"][target]["last_phase_outcome"] == "failed"
+            assert "Model not found" in results[0]
+        if entry == "multi_model_council":
+            assert f"[{target}] Failed: Model not found" in failure_lines(statuses)
+    else:
+        assert target in dispatched
+    assert set(checks) == (set() if case in ("admin", "bypass") else {target, peer})
+    if case == "admin" and hasattr(core_models, "has_base_model_access"):
+        sent, _, _ = await run_entry(
+            monkeypatch, entry, answer, role="user", valves=valves, entry_kwargs=entry_kwargs, extra_models=models,
+        )
+        assert peer in {body["model"] for body in sent}
+        assert target not in {body["model"] for body in sent}
+
+
+@pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
+@pytest.mark.parametrize("denied", ["wrapper", "target"])
+@pytest.mark.parametrize("version, check_target", [
+    ("0.8.10", False),
+    ("0.8.11", True),
+    pytest.param(None, CORE_PRE_RESOLVES_ARENA, marks=needs_legacy_arena_access, id="native-arena"),
+])
+async def test_council_and_review_check_arena_access(monkeypatch, entry, denied, version, check_target):
+    from open_webui import env
+    from open_webui.utils import models as core_models
+
+    if version is not None:
+        monkeypatch.setattr(env, "VERSION", version)
+    monkeypatch.setattr(env, "BYPASS_MODEL_ACCESS_CONTROL", False)
+    checked = []
+
+    def check_access(user, model):
+        model_id = model["id"]
+        if model_id != "plain":
+            checked.append(model_id)
+        if model_id == denied:
+            raise Exception("Model not found")
+
+    monkeypatch.setattr(core_models, "check_model_access", check_access)
+    models = {
+        **PLAIN_MODELS,
+        "wrapper": {"id": "wrapper", "owned_by": "arena", "info": {"meta": {"model_ids": ["target"]}}},
+        "target": {**PLAIN_MODELS["left"], "id": "target"},
+    }
+    valves, entry_kwargs = configured_with(entry, "wrapper", "plain", *(["plain"] if entry == "llm_review" else []))
+    results = []
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, role="user", valves=valves, entry_kwargs=entry_kwargs,
+        extra_models=models, results=results,
+    )
+
+    rejected = denied == "wrapper" or check_target
+    dispatched = {body["model"] for body in sent}
+    assert "plain" in dispatched
+    assert ("target" not in dispatched) is rejected
+    if rejected:
+        assert "Model not found" in results[0]
+    expected = ["wrapper", "target"] if denied == "target" and check_target else ["wrapper"]
+    assert checked and checked == expected * (len(checked) // len(expected))
 
 
 @needs_tether_models

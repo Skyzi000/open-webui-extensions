@@ -22,6 +22,7 @@ behaviorally important detail: ``llm_review`` preserves duplicates intentionally
 same model). Each plugin keeps its own version.
 """
 
+import re
 from typing import Any
 
 from fastapi import Request
@@ -31,6 +32,31 @@ async def _models_maybe_await(value: Any) -> Any:
     if hasattr(value, "__await__"):
         return await value
     return value
+
+
+async def check_resolved_model_access(request: Request, requested_id: str, model: dict, user: Any) -> None:
+    """Apply Core's access checks to a member's resolved route."""
+    from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL, VERSION
+
+    if user.role != "user" or BYPASS_MODEL_ACCESS_CONTROL:
+        return
+    if getattr(request.state, "direct", False) and model is getattr(request.state, "model", None):
+        return
+    requested = request.app.state.MODELS.get(requested_id) or {}
+
+    from open_webui.utils.models import check_model_access
+
+    if requested.get("owned_by") == "arena":
+        await _models_maybe_await(check_model_access(user, requested))
+        if model.get("id") == requested_id:
+            return
+        release = re.match(r"v?(\d+)\.(\d+)\.(\d+)", VERSION)
+        if release is None:
+            raise ValueError(f"Cannot determine Arena access rules for Core version {VERSION!r}")
+        if tuple(map(int, release.groups())) < (0, 8, 11):
+            return
+
+    await _models_maybe_await(check_model_access(user, model))
 
 
 async def _visible_shared_models(request: Request, user: Any) -> tuple[list[dict], set[str]]:
@@ -53,7 +79,7 @@ async def _include_tether_models(models: list[dict], shared: set[str], user: Any
         from open_webui.routers.openai import get_tether_models
     except ImportError:
         return models
-    # A shared model wins its id even where this user may not open it: Core would dispatch that one unchecked.
+    # A shared model wins its id even where this user may not open it, as Core resolves that id to the shared model.
     return [*models, *(model for model in (await get_tether_models(user)).values() if model["id"] not in shared)]
 
 

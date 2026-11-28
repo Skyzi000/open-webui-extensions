@@ -180,6 +180,7 @@ async def test_review_reuses_agents_md_across_cached_compose_review_and_revise(m
     monkeypatch.setattr(llm_review, "_visible_shared_models", AsyncMock(return_value=([{"id": "model"}], {"model"})))
     request = SimpleNamespace(
         app=SimpleNamespace(state=SimpleNamespace(MODELS={"model": {"id": "model"}})),
+        state=SimpleNamespace(),
         body=AsyncMock(return_value=b"{}"),
     )
     tool = llm_review.Tools()

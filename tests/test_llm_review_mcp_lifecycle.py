@@ -18,6 +18,8 @@ async def test_review_mcp_lifetime_across_effective_models(monkeypatch, outcome)
     import llm_review
     from open_webui.utils.mcp.client import MCPClient
 
+    monkeypatch.setattr("open_webui.utils.models.check_model_access", AsyncMock())
+
     opened, exit_attempts, closed, loaded, pipelines, loops, summaries, events = (
         [] for _ in range(8)
     )

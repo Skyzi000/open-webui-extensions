@@ -2,7 +2,7 @@
 title: LLM Review
 description: Run a collaborative writing process where multiple persona agents each produce a distinct, original draft — drafting independently, reviewing peers, and revising their own draft across multiple rounds. Returns one divergent draft per persona rather than a merged output. Independent implementation inspired by arXiv:2601.08003 "LLM Review".
 author: https://github.com/skyzi000
-version: 0.5.24
+version: 0.5.25
 license: MIT
 required_open_webui_version: 0.7.0
 """
@@ -58,7 +58,7 @@ from owui_ext.shared.tool_execution import (
     tool_call_labels,
 )
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients, resolve_mcp_tools
-from owui_ext.shared.models import extract_model_ids, get_available_models, validate_model_ids
+from owui_ext.shared.models import check_resolved_model_access, extract_model_ids, get_available_models, validate_model_ids
 from owui_ext.shared.skills import (
     extract_skill_ids,
     extract_skill_manifest,
@@ -4442,6 +4442,7 @@ CRITICAL RULES:
                         "\n".join(filter(None, (topic_text, requirements_text))), outputs
                     ),
                 )
+                await check_resolved_model_access(request, agent_model[agent_id], filter_pipeline["model"], user)
                 tools_dict, terminal_prompt, direct_prompts, agents_md = await ensure_tools(
                     filter_pipeline
                 )

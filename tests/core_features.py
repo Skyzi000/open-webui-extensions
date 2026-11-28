@@ -74,6 +74,12 @@ needs_arena_models = pytest.mark.skipif(
     not callable(_process_chat_payload) or "'arena'" not in inspect.getsource(_process_chat_payload),
     reason="Core 0.13.5 replaced arena models with router models",
 )
+_get_all_models = getattr(_optional_module("open_webui.utils.models"), "get_all_models", None)
+needs_legacy_arena_access = pytest.mark.skipif(
+    not callable(_get_all_models) or "arena_models" not in inspect.getsource(_get_all_models),
+    reason="Core 0.13.5 replaced Arena access with Router access",
+)
+CORE_PRE_RESOLVES_ARENA = callable(_process_chat_payload) and "arena_model_ids" in inspect.getsource(_process_chat_payload)
 needs_router_models = pytest.mark.skipif(
     not _module_exists("open_webui.utils.router_models"), reason="Core before 0.13.5 has no router models"
 )

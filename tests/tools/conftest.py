@@ -67,6 +67,9 @@ def install_open_webui_tool_stubs(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "open_webui.utils.access_control", access_control_module)
     monkeypatch.setattr(utils_package, "access_control", access_control_module, raising=False)
+    models_utils_module = _build_module("open_webui.utils.models", check_model_access=lambda user, model: None)
+    monkeypatch.setitem(sys.modules, "open_webui.utils.models", models_utils_module)
+    monkeypatch.setattr(utils_package, "models", models_utils_module, raising=False)
 
     async def _process_tool_result(
         request,

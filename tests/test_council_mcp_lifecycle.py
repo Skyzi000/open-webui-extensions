@@ -17,6 +17,8 @@ async def test_council_mcp_lifetime(monkeypatch, outcome):
     import multi_model_council as council
     from open_webui.utils.mcp.client import MCPClient
 
+    monkeypatch.setattr("open_webui.utils.models.check_model_access", AsyncMock())
+
     opened, exit_attempts, closed, loops = [], [], [], []
     started = asyncio.Event()
     blocked = asyncio.Event()

@@ -1043,6 +1043,8 @@ async def test_multi_model_council_resolves_terminal_from_request_body(monkeypat
 async def test_multi_model_council_resolves_terminal_once_before_parallel_members(
     monkeypatch, dummy_request, mock_user
 ):
+    dummy_request.state = SimpleNamespace()
+    dummy_request.app.state.MODELS = {}
     resolve_calls = []
     build_tools_terminal_ids = []
 
