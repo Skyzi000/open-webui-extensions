@@ -22,24 +22,28 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      TEST_LATEST_OPEN_WEBUI: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.open_webui_branch != 'pinned') }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "latest"
+          version: "latest-known"
+          require-checksums: true
           enable-cache: true
+          save-cache: ${{ env.TEST_LATEST_OPEN_WEBUI != 'true' }}
 
       - name: Set up Python
         run: uv python install 3.11
 
       - name: Update Open WebUI to latest
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.open_webui_branch != 'pinned')
+        if: env.TEST_LATEST_OPEN_WEBUI == 'true'
         run: |
           cd references/open-webui
           BRANCH="${{ inputs.open_webui_branch || 'main' }}"
@@ -53,6 +57,9 @@ jobs:
         # whose frontend build (npm) OOMs on CI runners. Tests import Core
         # from references/open-webui/backend via tests/conftest.py instead.
         run: uv sync --extra test --group dev --no-install-package open-webui
+        env:
+          UV_LOCKED: ${{ env.TEST_LATEST_OPEN_WEBUI != 'true' }}
+          UV_HTTP_RETRIES: "10"
 
       - name: Run all tests
         # No path argument: `testpaths` in pyproject.toml drives discovery
