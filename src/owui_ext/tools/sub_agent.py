@@ -1,7 +1,7 @@
 """
 title: Sub Agent
 author: skyzi000
-version: 0.6.17
+version: 0.6.18
 license: MIT
 required_open_webui_version: 0.9.6
 description: Run autonomous, tool-heavy tasks in a sub-agent and keep the main chat context clean.
@@ -19,6 +19,8 @@ and efficient.
 Requirements:
 - Native Function Calling must be enabled for the model
   (Model settings > Advanced Params> Function Calling: native)
+- Must run in the Open WebUI server process: it does not load with the Tool Sandbox on
+  (Admin Settings > Features > Tool Sandbox)
 
 Inspired by VS Code's runSubagent functionality, this tool was developed from scratch specifically for Open WebUI to ensure seamless integration and optimal performance.
 """
@@ -49,7 +51,6 @@ from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, VALVE_TO_CATE
 from owui_ext.shared.completion_response import format_chat_completion_error
 from owui_ext.shared.inlet_filters import (
     isolate_request_state,
-    isolate_tool_request,
     resolve_model_filter_pipeline,
     route_router_model,
     task_route_messages,
@@ -74,10 +75,7 @@ from owui_ext.shared.loop_compaction import (
     summary_response_incomplete_reason,
     usage_input_tokens,
 )
-from owui_ext.shared.model_features import (
-    model_has_note_knowledge,
-    model_knowledge_tools_enabled,
-)
+from owui_ext.shared.model_features import model_knowledge_tools_enabled
 from owui_ext.shared.notifications import emit_notification
 from owui_ext.shared.prompt_utils import (
     merge_prompt_sections,
@@ -711,6 +709,40 @@ async def _request_loop_summary(
     )
 
 
+async def _apply_system_model_params(request: Request, body: dict) -> dict:
+    import copy
+    import importlib.util
+
+    # Core's context compaction applies these params from 0.11.1, the release that added this helper.
+    try:
+        from open_webui.models.config import Config
+        from open_webui.utils.payload import apply_params_to_form_data
+    except ImportError:
+        return body
+
+    # Core 0.14.0 renamed task.model.params to system_model.params.
+    key = (
+        "system_model.params"
+        if importlib.util.find_spec("open_webui.routers.system_model") is not None
+        else "task.model.params"
+    )
+    params = await Config.get(key, {}) or {}
+    if not isinstance(params, dict):
+        params = {}
+    params = {k: v for k, v in params.items() if v is not None and v != ""}
+    model = request.app.state.MODELS.get(body["model"]) or {}
+    # The request Core's context compaction builds (utils/context_compaction.py:544-555).
+    summary = {name: body[name] for name in ("model", "messages", "stream", "metadata", "tools") if name in body}
+    # Core's helper decodes custom_params in place, and Config.get can return the shared default.
+    applied = apply_params_to_form_data(dict(summary), model, copy.deepcopy(params))
+    if applied == apply_params_to_form_data(dict(summary), model, {}):
+        return body
+    for name in ("tool_choice", "parallel_tool_calls"):
+        if name in body and name not in applied:
+            applied[name] = body[name]
+    return applied
+
+
 async def _build_summary_body(
     run: _LoopRunState,
     *,
@@ -750,6 +782,7 @@ async def _build_summary_body(
     metadata["task"] = "sub_agent_summary"
     metadata.pop("files", None)
     body["metadata"] = metadata
+    body = await _apply_system_model_params(request, body)
     _neutralize_forced_tool_choice(body)
     return body
 
@@ -1027,7 +1060,6 @@ async def run_sub_agent_loop(
         Final text response from the sub-agent
     """
     generate_chat_completion = core_chat_completion(extra_params)
-    tool_request = isolate_tool_request(extra_params.get("__request__"))
 
     custom_tools = await model_custom_tools(filter_pipeline)
     encoder: Any = None
@@ -1333,7 +1365,6 @@ async def run_sub_agent_loop(
                     {
                         **extra_params,
                         "__messages__": current_messages,
-                        "__request__": tool_request,
                     },
                     event_emitter=event_emitter,
                     state=agent_requests.tool_state,
@@ -1636,7 +1667,7 @@ class Tools:
         ENABLE_TIME_TOOLS: bool = Field(
             default=True,
             description=(
-                "Enable time utilities (get_current_timestamp, calculate_timestamp). "
+                "Enable time utilities (get_current_timestamp). "
                 "NOTE for all ENABLE_*_TOOLS toggles: These can only disable builtin tools; "
                 "they cannot enable tools that are disabled by global admin settings, "
                 "model capabilities, or chat UI features (e.g., web search)."
@@ -1648,18 +1679,19 @@ class Tools:
         )
         ENABLE_IMAGE_TOOLS: bool = Field(
             default=True,
-            description="Enable image generation tools (generate_image, edit_image).",
+            description="Enable image generation and editing tools (generate_image).",
         )
         ENABLE_VIDEO_TOOLS: bool = Field(
             default=True,
-            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+            description="Enable the video generation tool (generate_video).",
         )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
                 "Enable Core tools for listing, searching, reading, and showing files attached to the current chat "
                 "(list_chat_files, query_chat_files, grep_chat_files, view_file, display_file). Files exposed through "
-                "attached knowledge remain controlled by ENABLE_KNOWLEDGE_TOOLS."
+                "attached knowledge remain controlled by ENABLE_KNOWLEDGE_TOOLS; if it provides view_file or "
+                "display_file, that viewer can still open chat attachments by ID even with ENABLE_FILE_TOOLS off."
             ),
         )
         ENABLE_KNOWLEDGE_TOOLS: bool = Field(
@@ -1672,15 +1704,18 @@ class Tools:
         )
         ENABLE_USERS_TOOLS: bool = Field(
             default=True,
-            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
+            description="Enable the user directory search tool (search_users).",
         )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=True,
-            description="Enable memory tools (search_memories, add_memory, replace_memory_content).",
+            description=(
+                "Enable memory tools (search_memories, list_memory_paths, read_memory_path, list_memories, "
+                "update_memory)."
+            ),
         )
         ENABLE_NOTES_TOOLS: bool = Field(
             default=True,
-            description="Enable notes tools (search_notes, view_note, write_note, replace_note_content).",
+            description="Enable notes tools (search_notes, view_note, manage_note).",
         )
         ENABLE_CHANNELS_TOOLS: bool = Field(
             default=True,
@@ -1697,22 +1732,33 @@ class Tools:
             default=True,
             description="Enable code interpreter tools (execute_code).",
         )
+        ENABLE_PROGRAM_TOOLS: bool = Field(
+            default=True,
+            description="Enable the programmatic tool calling tool (run_program).",
+        )
         ENABLE_SKILLS_TOOLS: bool = Field(
             default=True,
-            description="Pass the parent conversation's skills to the sub-agent and allow the skill reading tools (view_skill, read_skill_file, grep_skill_files). The sub-agent gets the parent's <skill> blocks and <available_skills> list; on Open WebUI 0.13.1+, when the parent's model has skill tools and so got only the list, a sub-agent whose model has skill tools gets the list and the skills the chat activated as tool results instead, as Open WebUI gives them to a delegated task. If its model has no skill tools, it gets the chat's skills inlined the way Open WebUI does for such a model instead (Open WebUI 0.12.1+; older versions pass only the <skill> blocks). When off, the sub-agent gets no skills or skill tools.",
+            description="Pass the parent conversation's skills to the sub-agent and allow the skill reading tools (view_skill, read_skill_file, grep_skill_files). The sub-agent gets the parent's <skill> blocks and <available_skills> list; when the parent's model has skill tools and so got only the list, a sub-agent whose model has skill tools gets the list and the skills the chat activated as tool results instead, as Open WebUI gives them to a delegated task. If its model has no skill tools, it gets the chat's skills inlined the way Open WebUI does for such a model instead. When off, the sub-agent gets no skills or skill tools.",
         )
         ENABLE_SKILLS_WRITE_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable skill writing tools (update_skill_files, create_skill; Open WebUI 0.12.0+). "
+                "Enable skill writing tools (update_skill_files, create_skill). "
                 "Off by default because they change saved skills. Requires ENABLE_SKILLS_TOOLS."
             ),
         )
         ENABLE_TOOL_CREATION_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable the tool creation tool (create_tool; Open WebUI 0.13.0+). "
+                "Enable the tool creation tool (create_tool). "
                 "Off by default because it saves a new workspace tool and runs its code on the server."
+            ),
+        )
+        ENABLE_MODEL_TOOLS: bool = Field(
+            default=False,
+            description=(
+                "Enable the workspace model tool (manage_model). "
+                "Off by default because it creates and updates workspace models."
             ),
         )
         ENABLE_SUBAGENT_TOOLS: bool = Field(
@@ -1720,13 +1766,20 @@ class Tools:
             description=(
                 "Enable Core subagent tools (delegate_task, timer, send_message). Off by default because delegated "
                 "sub-agents use the parent conversation's tools rather than this agent's restrictions, "
-                "timer can schedule future work for the parent chat, and send_message (Open WebUI 0.13.5+) "
+                "timer can schedule future work for the parent chat, and send_message "
                 "can post to the user's other chats and start replies there."
             ),
         )
-        ENABLE_TASK_TOOLS: bool = Field(
+        ENABLE_TODO_TOOLS: bool = Field(
             default=True,
-            description="Enable task management tools (create_tasks, update_task).",
+            description=(
+                "Enable the to-do checklist tool (write_todos). In pre-0.6.18 versions ENABLE_TASK_TOOLS "
+                "controlled this checklist, so if you had turned it off, turn this off."
+            ),
+        )
+        ENABLE_FOLDER_TASK_TOOLS: bool = Field(
+            default=True,
+            description="Enable folder task tools (search_tasks, manage_task).",
         )
         ENABLE_AUTOMATION_TOOLS: bool = Field(
             default=True,
@@ -1846,8 +1899,9 @@ RESPONSE REQUIREMENTS:
         APPROVE_AGENT_TOOL_CALLS_ONCE: bool = Field(
             default=False,
             description=(
-                "Let approving this tool's call also approve the tool calls its sub-agents make (Open WebUI 0.13.1+). "
-                "Off: each of their tool calls follows the chat's tool permissions, so Ask asks about each and Auto checks each. "
+                "Let approving this tool's call also approve the tool calls its sub-agents make. "
+                "Off: each of their tool calls follows the chat's tool permissions, "
+                "so Ask asks about each call they make directly and Auto checks each. "
                 "On: once this tool's call is approved, or passes the Auto check without asking, its sub-agents run their tool calls without asking; "
                 "the next call of this tool and the chat's other tool calls are still checked. "
                 "Stays on for your later chats until you turn it off."

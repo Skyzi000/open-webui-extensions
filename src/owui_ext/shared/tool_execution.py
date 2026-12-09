@@ -14,13 +14,15 @@ with its sub-helpers:
 - ``emit_terminal_tool_event`` translates a successful Open Terminal
   builtin tool result into the matching ``terminal:*`` UI event.
 - ``execute_tool_call`` orchestrates the above and only injects the
-  per-call dynamic context (``__messages__`` / ``__files__`` /
-  ``__event_emitter__`` / ``__event_call__``, plus the calling agent's
-  ``__metadata__`` and ``__request__``) — never ``__user__`` /
+  per-call dynamic context (``__messages__`` / ``__files__``) — never ``__user__`` /
   ``__model__`` / ``__chat_id__`` /
   ``__message_id__``, because ``get_tools()`` already attached tool-specific
   ``UserValves`` to ``__user__["valves"]`` and overriding it would
   silently overwrite per-tool valves.
+- ``tools_bound_to`` gives an agent's tools the agent's own ``__request__``,
+  ``__metadata__`` and event handling the way Core binds a chat's tools when
+  it loads them, so every path that runs them (a direct call, a program,
+  Parallel Tools) finds the same bindings.
 
 The constants ``CITATION_TOOLS`` and ``TERMINAL_EVENT_TOOLS`` describe
 which tool names trigger citation sources / terminal UI events. They
@@ -829,6 +831,72 @@ def _record_failed_call(state: ToolCallState, function: dict) -> None:
     )
 
 
+RUN_PROGRAM_TOOL_ID = "builtin:run_program"
+
+
+async def tool_bound_to(tool: dict, bindings: dict) -> dict:
+    """A copy of *tool* whose callable runs on *bindings*, as Core binds a chat's tools to the chat's own.
+
+    An entry without a callable, as Tool Search's ``call_tool``, keeps none.
+    """
+    from open_webui.utils.tools import get_updated_tool_function
+
+    if "callable" in tool:
+        tool = {
+            **tool,
+            "callable": await _maybe_await(get_updated_tool_function(function=tool["callable"], extra_params=bindings)),
+        }
+    if isinstance(tool.get("file_tool"), dict):
+        tool = {**tool, "file_tool": await tool_bound_to(tool["file_tool"], bindings)}
+    return tool
+
+
+async def delegated_program_bound_to(tool: dict, bindings: dict) -> dict:
+    """Core's run_program *tool*, bound like ``tool_bound_to`` and running the calls inside its programs without asking.
+
+    The wrapper is registered as the function Core rebinds, so every later binding keeps it.
+    """
+    from functools import wraps
+
+    from open_webui.utils.tools import get_async_tool_function_and_apply_extra_params, get_builtin_function_introspection
+
+    loaded = tool["callable"]
+    raw = loaded.__function__
+
+    @wraps(raw)
+    async def delegated(*args, **kwargs):
+        metadata = kwargs["__metadata__"]
+        kwargs["__metadata__"] = {**metadata, "params": {**(metadata.get("params") or {}), "tool_approval_mode": "full"}}
+        return await raw(*args, **kwargs)
+
+    callable_ = await get_async_tool_function_and_apply_extra_params(
+        delegated, {**loaded.__extra_params__, **bindings}, get_builtin_function_introspection(raw)
+    )
+    return {**tool, "callable": callable_}
+
+
+async def tools_bound_to(tools: dict, params: dict, *, delegated: bool = False) -> dict:
+    """The tools of the agent whose loop runs with *params*, bound to its request, metadata and event handling.
+
+    Calls inside a program keep these, as Core refreshes only messages and files for them. ``__user__`` stays as
+    loaded, since Core binds each tool's own UserValves into it. When *delegated*, Core's run_program runs the calls
+    inside its programs without asking, as the agent's own calls run.
+    """
+    bound = {}
+    for name, tool in tools.items():
+        bindings = {
+            "__request__": params.get("__request__"),
+            "__metadata__": params.get("__metadata__"),
+            "__event_call__": params.get("__event_call__"),
+            "__event_emitter__": mark_saved_image_files(params.get("__event_emitter__"), tool, name),
+        }
+        if delegated and tool.get("tool_id") == RUN_PROGRAM_TOOL_ID:
+            bound[name] = await delegated_program_bound_to(tool, bindings)
+        else:
+            bound[name] = await tool_bound_to(tool, bindings)
+    return bound
+
+
 async def execute_tool_call(
     tool_call: dict,
     tools_dict: dict,
@@ -1020,16 +1088,7 @@ async def _execute_single_call(
                 call_params = {
                     "__messages__": extra_params.get("__messages__", []),
                     "__files__": metadata.get("files") or [],
-                    "__event_emitter__": mark_saved_image_files(
-                        extra_params.get("__event_emitter__"), tool, tool_function_name
-                    ),
-                    "__event_call__": extra_params.get("__event_call__"),
                 }
-                # Loaded tools are shared by agents, while Core binds each
-                # chat's own metadata to its tools.
-                call_params["__metadata__"] = metadata
-                if extra_params.get("__request__") is not None:
-                    call_params["__request__"] = extra_params["__request__"]
                 tool_function = await _maybe_await(get_updated_tool_function(
                     function=tool_function,
                     extra_params=call_params,

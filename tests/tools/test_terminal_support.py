@@ -2625,6 +2625,25 @@ async def test_build_tools_dict_passes_v0111_note_chat_state(
     assert received == [True]
 
 
+# Core's builtins whose functions take ``__model_knowledge__`` (tools/builtin.py), so their bound callables keep it.
+MODEL_KNOWLEDGE_BUILTINS = {
+    "display_file", "grep_knowledge_files", "list_knowledge", "query_knowledge_files", "search_knowledge_files", "view_file",
+}
+
+
+def core_catalog(names, knowledge):
+    """Builtins *names* as Core's ``get_builtin_tools`` binds them for a model with *knowledge* attached."""
+
+    def bound(name):
+        async def function(**kwargs):
+            return name
+
+        function.__extra_params__ = {"__model_knowledge__": knowledge} if name in MODEL_KNOWLEDGE_BUILTINS else {}
+        return function
+
+    return {name: {"type": "builtin", "callable": bound(name)} for name in names}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("source", "files_enabled", "knowledge_enabled", "expected"),
@@ -2648,22 +2667,18 @@ async def test_build_tools_dict_filters_view_file_by_source_category(
 ):
     import open_webui.utils.tools as ow_tools
 
+    knowledge = [{"type": "file", "id": "knowledge-file"}] if source in ("knowledge", "both") else []
+
     def fake_get_builtin_tools(request, extra_params, features=None, model=None):
         names = {"view_file"}
         if source in ("files", "both"):
             names.add("list_chat_files")
-        return {name: {"type": "builtin"} for name in names}
+        if source in ("knowledge", "both"):
+            names.add("query_knowledge_files")
+        return core_catalog(names, knowledge)
 
     monkeypatch.setattr(ow_tools, "get_builtin_tools", fake_get_builtin_tools)
-    model = {}
-    if source in ("knowledge", "both"):
-        model = {
-            "info": {
-                "meta": {
-                    "knowledge": [{"type": "file", "id": "knowledge-file"}]
-                }
-            }
-        }
+    model = {"info": {"meta": {"knowledge": knowledge}}} if knowledge else {}
 
     tools_dict, _ = await sub_agent.build_tools_dict(
         request=dummy_request,
@@ -2691,10 +2706,7 @@ async def test_build_tools_dict_does_not_keep_view_file_for_disabled_model_knowl
     import open_webui.utils.tools as ow_tools
 
     def fake_get_builtin_tools(request, extra_params, features=None, model=None):
-        return {
-            name: {"type": "builtin"}
-            for name in {"list_chat_files", "view_file"}
-        }
+        return core_catalog({"list_chat_files", "view_file"}, [{"type": "file", "id": "knowledge-file"}])
 
     monkeypatch.setattr(ow_tools, "get_builtin_tools", fake_get_builtin_tools)
     model = {
@@ -2711,6 +2723,7 @@ async def test_build_tools_dict_does_not_keep_view_file_for_disabled_model_knowl
         request=dummy_request,
         model=model,
         metadata={
+            **BUILTIN_CHAT,
             "features": {},
             "files": [{"type": "file", "id": "chat-file"}],
         },
@@ -2736,10 +2749,8 @@ async def test_build_tools_dict_does_not_treat_invalid_knowledge_as_view_file_so
     import open_webui.utils.tools as ow_tools
 
     def fake_get_builtin_tools(request, extra_params, features=None, model=None):
-        return {
-            name: {"type": "builtin"}
-            for name in {"list_chat_files", "view_file"}
-        }
+        # Core before 0.11.0 binds the model's knowledge list as stored.
+        return core_catalog({"list_chat_files", "view_file", "query_knowledge_files"}, [{"type": "file"}])
 
     monkeypatch.setattr(ow_tools, "get_builtin_tools", fake_get_builtin_tools)
 
@@ -2754,6 +2765,7 @@ async def test_build_tools_dict_does_not_treat_invalid_knowledge_as_view_file_so
             }
         },
         metadata={
+            **BUILTIN_CHAT,
             "features": {},
             "files": [{"type": "file", "id": "chat-file"}],
         },
@@ -2770,68 +2782,6 @@ async def test_build_tools_dict_does_not_treat_invalid_knowledge_as_view_file_so
     )
 
     assert "view_file" not in tools_dict
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("source", "core_has_attached_knowledge", "expected"),
-    [
-        ("model", False, True),
-        ("folder", False, True),
-        ("chat", False, False),
-        ("chat", True, True),
-    ],
-)
-async def test_build_tools_dict_classifies_note_knowledge_by_core_capability(
-    monkeypatch,
-    dummy_request,
-    source,
-    core_has_attached_knowledge,
-    expected,
-):
-    import open_webui.utils.tools as ow_tools
-
-    def fake_get_builtin_tools(request, extra_params, features=None, model=None):
-        return {"view_note": {"type": "builtin"}}
-
-    monkeypatch.setattr(ow_tools, "get_builtin_tools", fake_get_builtin_tools)
-    if core_has_attached_knowledge:
-        monkeypatch.setattr(
-            ow_tools,
-            "get_attached_knowledge",
-            lambda model, metadata: [],
-            raising=False,
-        )
-    else:
-        monkeypatch.delattr(ow_tools, "get_attached_knowledge", raising=False)
-
-    note = {"type": "note", "id": "attached-note"}
-    model = {"info": {"meta": {"capabilities": {"file_context": False}}}}
-    metadata = {**BUILTIN_CHAT, "features": {}}
-    if source == "model":
-        model["info"]["meta"]["knowledge"] = [note]
-    elif source == "folder":
-        metadata["folder_knowledge"] = [note]
-    else:
-        metadata["files"] = [note]
-
-    tools_dict, _ = await sub_agent.build_tools_dict(
-        request=dummy_request,
-        model=model,
-        metadata=metadata,
-        user=SimpleNamespace(id="u1"),
-        valves=SimpleNamespace(
-            ENABLE_NOTES_TOOLS=False,
-            ENABLE_KNOWLEDGE_TOOLS=True,
-        ),
-        extra_params={},
-        tool_id_list=[],
-        excluded_tool_ids=None,
-        resolved_terminal_id="",
-        resolved_direct_tool_servers=[],
-    )
-
-    assert ("view_note" in tools_dict) is expected
 
 
 @pytest.mark.asyncio

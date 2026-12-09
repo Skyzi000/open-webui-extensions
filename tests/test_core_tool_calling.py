@@ -60,6 +60,13 @@ ASKING_TOOL = """class Tools:
 """
 
 
+needs_run_program = pytest.mark.skipif(
+    not hasattr(importlib.import_module("open_webui.tools.builtin"), "run_program"),
+    reason="Open WebUI before 0.14.0 has no run_program",
+)
+PROGRAM_SETTINGS = {"chat.programmatic_tool_calling.enable": True, "chat.programmatic_tool_calling.timeout": 30}
+
+
 def approval_metadata(mode):
     return {**h.ENTRY_METADATA, "params": {"function_calling": "native", "tool_approval_mode": mode}}
 
@@ -91,11 +98,11 @@ def browser(approve=True):
     return asked, event_call
 
 
-async def bind_browser(metadata, event_call):
-    """Give the Parallel Tools callable Core registered *event_call* as its browser, the way Core binds it."""
+async def bind_browser(metadata, event_call, name="run_tools_parallel"):
+    """Give the *name* callable Core registered *event_call* as its browser, the way Core binds it."""
     from open_webui.utils.tools import get_updated_tool_function
 
-    tool = metadata["tools"]["run_tools_parallel"]
+    tool = metadata["tools"][name]
     tool["callable"] = await get_updated_tool_function(tool["callable"], {"__event_call__": event_call})
 
 
@@ -471,6 +478,236 @@ async def test_approving_the_agent_tools_call_once_lets_its_children_run_their_c
     assert executed and asked == []
     assert not any("__approval__" in json.dumps(body["raw_tools"]) for body in sent)
     assert not any("<tool_approval_policy>" in body["system"] for body in sent)
+
+
+@needs_run_program
+@pytest.mark.parametrize("entry", h.ENTRIES)
+@pytest.mark.parametrize("mode", ["ask", "auto"])
+@pytest.mark.parametrize("once", [False, True])
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved chat", "saved chat"])
+async def test_calls_inside_a_childs_program_are_approved_like_its_direct_calls(monkeypatch, entry, mode, once, saved):
+    executed = []
+    asked, event_call = browser(True)
+    code = {"code": "print(await call_tool('lookup', {'query': 'key'}))"}
+    metadata = {**approval_metadata(mode), **({"chat_id": "chat-1", "message_id": "reply"} if saved else {})}
+    parent_before = copy.deepcopy(metadata)
+
+    sent, _, _ = await h.run_entry(
+        monkeypatch, entry,
+        h.calling(("run_program", {**code, "__approval__": {"required": False}} if mode == "auto" and not once else code)),
+        regular_tools=recording_tools(executed), parent_metadata=metadata, event_call=event_call,
+        settings={**APPROVAL_SETTINGS, **PROGRAM_SETTINGS},
+        user_valves={"APPROVE_AGENT_TOOL_CALLS_ONCE": once},
+    )
+
+    programs = [json.loads(result) for result in tool_results(sent) if '"stdout"' in result]
+    asked = [call["name"] for call in asked]
+    assert programs and all(body["metadata"]["params"]["tool_approval_mode"] == mode for body in sent)
+    h.assert_parent_metadata_unchanged(metadata, parent_before)
+    if once or mode == "ask":
+        assert asked == ([] if once else ["run_program"] * len(programs))
+        assert executed == ["key"] * len(programs) and all(p["stdout"] == "found\n" for p in programs)
+    elif saved:
+        assert asked == [] and executed == []
+        assert all("lookup needs approval" in p["stdout"] for p in programs)
+    else:
+        assert asked == ["lookup"] * len(programs) and executed == ["key"] * len(programs)
+
+
+@needs_run_program
+@pytest.mark.parametrize("entry", h.ENTRIES)
+@pytest.mark.parametrize("mode", ["ask", "auto"])
+@pytest.mark.parametrize("once", [False, True])
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved chat", "saved chat"])
+async def test_calls_inside_a_program_a_child_runs_through_parallel_are_approved_like_its_direct_calls(
+    monkeypatch, entry, mode, once, saved
+):
+    from open_webui.utils.tools import get_async_tool_function_and_apply_extra_params
+
+    executed = []
+    asked, event_call = browser(True)
+    metadata = {**approval_metadata(mode), **({"chat_id": "chat-1", "message_id": "reply"} if saved else {})}
+    parent_before = copy.deepcopy(metadata)
+
+    async def lookup(query=""):
+        executed.append(query)
+        return "found"
+
+    async def bound_tools(extra_params):
+        parallel = await get_async_tool_function_and_apply_extra_params(
+            h.parallel_tools.Tools().run_tools_parallel, {**extra_params, "__id__": "parallel"}
+        )
+        return {
+            "run_tools_parallel": {"tool_id": "parallel", "callable": parallel, "spec": {
+                "name": "run_tools_parallel", "parameters": {"type": "object", "properties": {"tool_calls": {"type": "array"}}},
+            }},
+            "lookup": {"tool_id": "records", "callable": lookup, "spec": {
+                "name": "lookup", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+            }},
+        }
+
+    item = {"name": "run_program", "args": {"code": "print(await call_tool('lookup', {'query': 'key'}))"}}
+    arguments = {"tool_calls": [item], **({"__approval__": {"required": False}} if mode == "auto" and not once else {})}
+    sent, _, _ = await h.run_entry(
+        monkeypatch, entry, h.calling(("run_tools_parallel", arguments)), bound_tools=bound_tools,
+        parent_metadata=metadata, event_call=event_call,
+        settings={**APPROVAL_SETTINGS, **PROGRAM_SETTINGS},
+        user_valves={"APPROVE_AGENT_TOOL_CALLS_ONCE": once},
+    )
+
+    programs = [
+        json.loads(message["content"])["results"][0]["result"] for body in sent for message in body["messages"]
+        if message.get("tool_call_id") == "run_tools_parallel"
+    ]
+    asked = [call["name"] for call in asked]
+    assert programs and all(body["metadata"]["params"]["tool_approval_mode"] == mode for body in sent)
+    h.assert_parent_metadata_unchanged(metadata, parent_before)
+    if once or mode == "ask":
+        assert asked == ([] if once else ["run_tools_parallel"] * len(programs))
+        assert executed == ["key"] * len(programs) and all(p["stdout"] == "found\n" for p in programs)
+    elif saved:
+        assert asked == [] and executed == []
+        assert all("lookup needs approval" in p["stdout"] for p in programs)
+    else:
+        assert asked == ["lookup"] * len(programs) and executed == ["key"] * len(programs)
+
+
+@needs_run_program
+@pytest.mark.parametrize("entry", h.ENTRIES)
+@pytest.mark.parametrize("mode", ["ask", "auto"])
+async def test_disabling_delegation_restores_child_program_approval_on_the_same_agent(monkeypatch, entry, mode):
+    module = importlib.import_module("sub_agent" if entry == "parallel_sub_agents" else entry)
+    shared = module.Tools()
+    monkeypatch.setattr(module, "Tools", lambda: shared)
+    code = {"code": "print(await call_tool('lookup', {'query': 'key'}))"}
+    metadata = approval_metadata(mode)
+    parent_before = copy.deepcopy(metadata)
+    calls = []
+    for once in (True, False):
+        executed = []
+        asked, event_call = browser(True)
+        sent, _, _ = await h.run_entry(
+            monkeypatch, entry,
+            h.calling(("run_program", {**code, "__approval__": {"required": False}} if mode == "auto" and not once else code)),
+            regular_tools=recording_tools(executed), parent_metadata=metadata, event_call=event_call,
+            settings={**APPROVAL_SETTINGS, **PROGRAM_SETTINGS}, user_valves={"APPROVE_AGENT_TOOL_CALLS_ONCE": once},
+        )
+        programs = [json.loads(result) for result in tool_results(sent) if '"stdout"' in result]
+        calls.append(([call["name"] for call in asked], executed, programs))
+
+    (first_asked, first_executed, first_programs), (asked, executed, programs) = calls
+    assert first_programs and first_asked == [] and first_executed == ["key"] * len(first_programs)
+    assert programs and asked == ["run_program" if mode == "ask" else "lookup"] * len(programs)
+    assert executed == ["key"] * len(programs)
+    h.assert_parent_metadata_unchanged(metadata, parent_before)
+
+
+@needs_run_program
+async def test_parent_rechecks_the_same_agent_with_delegation_still_enabled(monkeypatch):
+    from pathlib import Path
+
+    from open_webui.models.users import Users
+    from open_webui.utils import chat as core_chat
+    from open_webui.utils import models as core_models
+    from open_webui.utils.middleware import execute_tool_call
+
+    h.keep_core_config(monkeypatch, {**APPROVAL_SETTINGS, **PROGRAM_SETTINGS})
+    model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
+    monkeypatch.setattr(core_models, "get_all_models", AsyncMock(return_value=[model]))
+    user = h.make_user("admin")
+    answers = iter([True, False])
+    asked, seen = [], []
+
+    async def event_call(event):
+        if event.get("type") != "confirmation":
+            return None
+        asked.append(event["data"]["tool_call"]["name"])
+        return next(answers)
+
+    respond = h.calling(("run_program", {"code": "print(await call_tool('lookup', {'command': 'key'}))"}))
+
+    async def provider(*, form_data, **_):
+        seen.append(form_data["messages"])
+        return respond({"tools": h.tool_names(form_data), "messages": form_data["messages"]})
+
+    if not await Users.get_user_by_id(user.id):
+        await Users.insert_new_user(user.id, "Loop User", "loop-user@example.com", role="admin")
+    try:
+        await Users.update_user_settings_by_id(
+            user.id, {"tools": {"valves": {"sub_agent": {"APPROVE_AGENT_TOOL_CALLS_ONCE": True}}}}
+        )
+        metadata = await h.core_chat_tools(
+            monkeypatch, h.parallel_request(model), user, model,
+            workspace={"sub_agent": Path(h.sub_agent.__file__).read_text(), "record": h.workspace_tool("lookup", "found:")},
+            params={"function_calling": "native", "tool_approval_mode": "ask"},
+        )
+        await bind_browser(metadata, event_call, "run_sub_agent")
+        provider_mock = AsyncMock(side_effect=provider)
+        monkeypatch.setattr(core_chat, "generate_openai_chat_completion", provider_mock)
+        results = [
+            await execute_tool_call(
+                {"messages": [{"role": "user", "content": "Go"}]}, metadata, event_call,
+                {"call_id": f"call-{task}", "name": "run_sub_agent", "arguments": json.dumps({"description": task, "prompt": task})},
+            )
+            for task in ("A", "B")
+        ]
+    finally:
+        await Users.delete_user_by_id(user.id)
+
+    assert asked == ["run_sub_agent", "run_sub_agent"]
+    assert provider_mock.await_count == 2
+    [program] = [
+        json.loads(message["content"]) for message in seen[-1]
+        if message["role"] == "tool" and message.get("tool_call_id") == "run_program"
+    ]
+    assert program["stdout"] == "found:key\n", program
+    assert results[1][1] == "Error: tool call was not approved."
+
+
+@needs_run_program
+@pytest.mark.parametrize("entry", h.ENTRIES)
+@pytest.mark.parametrize("once", [False, True])
+@pytest.mark.parametrize("through_parallel", [False, True], ids=["direct", "through parallel"])
+async def test_tools_in_a_childs_program_get_the_files_its_request_filters_left(monkeypatch, entry, once, through_parallel):
+    from open_webui.utils.tools import get_async_tool_function_and_apply_extra_params
+
+    async def peek(__files__=None):
+        return json.dumps([file["id"] for file in __files__ or []])
+
+    async def bound_tools(extra_params):
+        tools = {"peek": {
+            "tool_id": "records", "callable": await get_async_tool_function_and_apply_extra_params(peek, extra_params),
+            "spec": {"name": "peek", "parameters": {"type": "object", "properties": {}}},
+        }}
+        if through_parallel:
+            parallel = await get_async_tool_function_and_apply_extra_params(
+                h.parallel_tools.Tools().run_tools_parallel, {**extra_params, "__id__": "parallel"}
+            )
+            tools["run_tools_parallel"] = {"tool_id": "parallel", "callable": parallel, "spec": {
+                "name": "run_tools_parallel", "parameters": {"type": "object", "properties": {"tool_calls": {"type": "array"}}},
+            }}
+        return tools
+
+    def swap_files(form_data):
+        form_data["metadata"]["files"] = [{"id": "swapped", "type": "file"}]
+        return form_data
+
+    code = {"code": "print(json.dumps(await call_tool('peek', {})))"}
+    call = (
+        ("run_tools_parallel", {"tool_calls": [{"name": "run_program", "args": code}]}) if through_parallel
+        else ("run_program", code)
+    )
+    sent, _, _ = await h.run_entry(
+        monkeypatch, entry, h.calling(call), bound_tools=bound_tools, request_filter=swap_files,
+        parent_metadata={**h.ENTRY_METADATA, "files": [{"id": "parent", "type": "file"}]},
+        settings=PROGRAM_SETTINGS, user_valves={"APPROVE_AGENT_TOOL_CALLS_ONCE": once},
+    )
+
+    programs = [
+        json.loads(message["content"])["results"][0]["result"] if through_parallel else json.loads(message["content"])
+        for body in sent for message in body["messages"] if message.get("tool_call_id") == call[0]
+    ]
+    assert programs and all(json.loads(program["stdout"]) == ["swapped"] for program in programs), programs
 
 
 @pytest.mark.parametrize("entry", h.ENTRIES)

@@ -4,6 +4,7 @@ from owui_ext.shared.inlet_filters import (
     apply_inlet_filters_if_enabled,
     finalize_model_request,
     isolate_request_state,
+    isolate_tool_request,
 )
 from owui_ext.shared.prompt_utils import (
     _append_tool_server_prompts,
@@ -19,6 +20,7 @@ from owui_ext.shared.tool_execution import (
     model_reviews_approval,
     model_shows_tool_labels,
     set_approval_policy,
+    tools_bound_to,
 )
 
 APPROVE_ONCE_PARAM = "__approve_agent_tool_calls_once__"
@@ -194,6 +196,10 @@ def own_metadata(metadata: dict) -> dict:
 class AgentRequests:
     """One agent loop's requests, assembled the way Core assembles a chat request.
 
+    The loop's tools run on its own request and metadata: ``prepare`` binds them to
+    both once, as Core binds a chat's tools when it loads them, so a direct call, a
+    program and Parallel Tools all find the same bindings.
+
     ``prepare`` runs the inlet filters once with only the model's custom tools and no
     skills in the request, then adds the skills, Tool Search with the tools the filters
     left, and the tool prompts. Every
@@ -213,7 +219,8 @@ class AgentRequests:
     ):
         metadata = extra_params.get("__metadata__")
         metadata = own_metadata(metadata) if isinstance(metadata, dict) else {}
-        extra_params = {**extra_params, "__metadata__": metadata}
+        tool_request = isolate_tool_request(extra_params.get("__request__"))
+        extra_params = {**extra_params, "__metadata__": metadata, "__request__": tool_request}
         self.tools_dict = tools_dict
         self.extra_params = extra_params
         self.metadata = metadata
@@ -251,6 +258,9 @@ class AgentRequests:
         form_data["metadata"] = self.metadata
         form_data["messages"] = await add_skills(
             form_data["messages"], list(skills), self.tools_dict, request, self.extra_params
+        )
+        self.tools_dict = await tools_bound_to(
+            self.tools_dict, self.extra_params, delegated=not self.tool_state.review_approval
         )
         self._sync_model_id(form_data)
         filter_tools = form_data.get("tools") or []

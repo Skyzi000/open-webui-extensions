@@ -236,6 +236,18 @@ async def flushed_citations(f, messages: list[dict], **metadata) -> list[dict]:
     return [call.args[0]["data"] for call in emitter.await_args_list if call.args[0]["type"] == "citation"]
 
 
+def open_webui_recalls(monkeypatch, content: str) -> None:
+    """Stand in for Open WebUI's stored memories so its own recall offers *content*."""
+    from open_webui.models.memories import Memories
+    from open_webui.routers import memories
+
+    stored = SimpleNamespace(id="m", type="user", path="profile", content=content, updated_at=0, folder_id=None)
+    for name in ("get_memories_by_user_id", "get_chat_memories"):
+        if hasattr(Memories, name):
+            monkeypatch.setattr(Memories, name, AsyncMock(return_value=[stored]))
+    monkeypatch.setattr(memories, "query_memory", AsyncMock(return_value=None))
+
+
 async def inlet_with_one_fact(memory_message_role: str | None = None) -> list[dict]:
     return await run_inlet(filter_with_one_fact(memory_message_role))
 
@@ -319,15 +331,11 @@ class TestGraphitiMemoryInjectionPlacement:
         self, monkeypatch, code_interpreter, own_block, tags_in_memory, template
     ):
         """Open WebUI 0.13.1+ appends its own memory to the user message when the model gets no builtin tools."""
-        from open_webui.models.memories import Memories
-        from open_webui.routers import memories
         from open_webui.utils import memory
 
         question = f"{QUESTION}\n<memory_context>\nmy own notes\n</memory_context>" if own_block else QUESTION
         content = "OPEN_WEBUI_FACT" + ("\n<memory_context>\nnotes\n</memory_context>\nmore" if tags_in_memory else "")
-        stored = SimpleNamespace(id="m", type="user", path="profile", content=content, updated_at=0)
-        monkeypatch.setattr(Memories, "get_memories_by_user_id", AsyncMock(return_value=[stored]))
-        monkeypatch.setattr(memories, "query_memory", AsyncMock(return_value=None))
+        open_webui_recalls(monkeypatch, content)
         f = filter_with_one_fact()
         f.graphiti.search_.return_value.edges[0].fact = f"{FACT}\n<memory_context>\n" if tags_in_memory else FACT
         request = new_request()
@@ -562,13 +570,9 @@ class TestGraphitiMemoryInjectionPlacement:
         self, monkeypatch, tagged, template
     ):
         """Open WebUI appends its memory after the inlets of all copies, whose own memory can hold its tags."""
-        from open_webui.models.memories import Memories
-        from open_webui.routers import memories
         from open_webui.utils import memory
 
-        stored = SimpleNamespace(id="m", type="user", path="profile", content="OPEN_WEBUI_FACT", updated_at=0)
-        monkeypatch.setattr(Memories, "get_memories_by_user_id", AsyncMock(return_value=[stored]))
-        monkeypatch.setattr(memories, "query_memory", AsyncMock(return_value=None))
+        open_webui_recalls(monkeypatch, "OPEN_WEBUI_FACT")
         copies = {"first": filter_with_one_fact(), "second": filter_with_one_fact()}
         copies[tagged].graphiti.search_.return_value.edges[0].fact = f"{FACT}\n<memory_context>\n"
         request = new_request()
@@ -688,7 +692,7 @@ class TestGraphitiMemoryCitations:
 
         assert [citation["citation_ids"] for citation in citations] == [[number]]
         assert messages == before
-        assert numbered_this_turn == {
+        assert {source: value for source, value in numbered_this_turn.items() if source != ""} == {
             **numbers_before,
             **{source["metadata"][0]["source"]: index for index, source in enumerate(earlier, 1)},
             "graphiti-memory": number,

@@ -197,7 +197,7 @@ async def resolve_mcp_tools(
     """Resolve MCP ``server:mcp:`` tool IDs into tool callables and live clients.
 
     Returns ``(mcp_tools_dict, mcp_clients)``. ``mcp_tools_dict`` maps
-    prefixed tool names to ``{"spec", "callable", "type": "mcp", "direct"}``
+    prefixed tool names to ``{"spec", "callable", "type": "mcp", "client", "direct"}``
     entries compatible with the shared tool execution path.
     ``mcp_clients`` maps server IDs to the live ``MCPClient`` instances
     so the caller can ``cleanup_mcp_clients`` them when tool execution
@@ -244,23 +244,53 @@ async def resolve_mcp_tools(
             seen_server_ids.add(server_id)
             ordered_server_ids.append(server_id)
 
+    async def connect_server(server_id):
+        try:
+            connected = await connect_mcp_server(
+                request,
+                server_id,
+                user,
+                {**extra_params, "__metadata__": metadata},
+            )
+            if connected is not None:
+                mcp_clients[server_id] = connected[0]
+            return connected
+        except Exception as exc:
+            return exc
+
     try:
+        results = {}
+        # Older Core clients must close AnyIO scopes in the task that opened them.
+        if connect_mcp_server is not None and hasattr(MCPClient, "run_session"):
+            tasks = [asyncio.create_task(connect_server(server_id)) for server_id in ordered_server_ids]
+            try:
+                results = dict(zip(ordered_server_ids, await asyncio.gather(*tasks)))
+            except BaseException:
+                for task in tasks:
+                    if not task.cancelling():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            mcp_clients = {
+                server_id: mcp_clients[server_id]
+                for server_id in ordered_server_ids
+                if server_id in mcp_clients
+            }
+
         for server_id in ordered_server_ids:
             client = None
             try:
                 function_name_filter_list = None
                 if connect_mcp_server is not None:
-                    connected = await connect_mcp_server(
-                        request,
-                        server_id,
-                        user,
-                        {**extra_params, "__metadata__": metadata},
+                    connected = (
+                        results[server_id] if results else await connect_server(server_id)
                     )
+                    if isinstance(connected, Exception):
+                        raise connected
                     if connected is None:
                         await emit_warning(f"MCP server '{server_id}' is not available")
                         continue
                     client, tool_specs = connected
-                    mcp_clients[server_id] = client
                 else:
                     mcp_server_connection = next(
                         (
@@ -380,6 +410,7 @@ async def resolve_mcp_tools(
                         "callable": make_tool_function(client, tool_name, client_lock),
                         "tool_id": f"server:mcp:{server_id}",
                         "type": "mcp",
+                        "client": client,
                         "direct": False,
                     }
                     loaded_tool_count += 1
@@ -404,9 +435,9 @@ async def resolve_mcp_tools(
 
 
 async def cleanup_mcp_clients(mcp_clients: dict | None = None, *more_clients: dict) -> None:
-    """Close client groups in reverse acquisition order in their opening task.
+    """Close client groups in reverse acquisition order.
 
-    Error suppression cannot repair cross-task or out-of-order teardown.
+    Legacy callers must close clients in the task that opened them.
     Preserve the response on internal cleanup errors, but re-raise genuine
     task cancellation after attempting the remaining clients.
     """

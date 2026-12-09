@@ -2,9 +2,13 @@
 title: Multi Model Council
 description: Run a multi-model council decision with majority vote. Each council member operates independently, can use tools (web search, knowledge bases, etc.) for analysis, and returns their vote with reasoning.
 author: https://github.com/skyzi000
-version: 0.1.37
+version: 0.1.38
 license: MIT
 required_open_webui_version: 0.7.0
+
+Requirements:
+- Must run in the Open WebUI server process: it does not load with the Tool Sandbox on
+  (Admin Settings > Features > Tool Sandbox)
 """
 
 # === GENERATED FILE - DO NOT EDIT ===
@@ -62,7 +66,12 @@ async def route_router_model(request: Request, router: dict, user: Any, messages
     from fastapi import HTTPException
     from open_webui.utils.router_models import resolve_router_model
 
-    selected_id, _strategy = await resolve_router_model(router["id"], {"messages": list(messages or [])}, user)
+    form_data = {"messages": list(messages or [])}
+    # Core 0.14.0 added the request as the first parameter.
+    if "request" in inspect.signature(resolve_router_model).parameters:
+        selected_id, _strategy = await resolve_router_model(request, router["id"], form_data, user)
+    else:
+        selected_id, _strategy = await resolve_router_model(router["id"], form_data, user)
     selected = request.app.state.MODELS.get(selected_id)
     if not selected:
         raise HTTPException(status_code=404, detail="Model not found")
@@ -348,14 +357,12 @@ def _append_tool_server_prompts(form_data: dict, extra_params: dict) -> dict:
         msg = {**messages[0]}
         content = msg.get("content", "")
         if isinstance(content, list):
-            msg["content"] = [
-                (
-                    {**item, "text": f"{item['text']}\n{combined}"}
-                    if item.get("type") == "text"
-                    else item
-                )
-                for item in content
-            ]
+            msg["content"] = parts = content.copy()
+            for index in range(len(parts) - 1, -1, -1):
+                item = parts[index]
+                if item.get("type") == "text":
+                    parts[index] = {**item, "text": f"{item['text']}\n{combined}"}
+                    break
         else:
             msg["content"] = f"{content}\n\n{combined}" if content else combined
         messages[0] = msg
@@ -1652,6 +1659,72 @@ def _record_failed_call(state: ToolCallState, function: dict) -> None:
     )
 
 
+RUN_PROGRAM_TOOL_ID = "builtin:run_program"
+
+
+async def tool_bound_to(tool: dict, bindings: dict) -> dict:
+    """A copy of *tool* whose callable runs on *bindings*, as Core binds a chat's tools to the chat's own.
+
+    An entry without a callable, as Tool Search's ``call_tool``, keeps none.
+    """
+    from open_webui.utils.tools import get_updated_tool_function
+
+    if "callable" in tool:
+        tool = {
+            **tool,
+            "callable": await _maybe_await(get_updated_tool_function(function=tool["callable"], extra_params=bindings)),
+        }
+    if isinstance(tool.get("file_tool"), dict):
+        tool = {**tool, "file_tool": await tool_bound_to(tool["file_tool"], bindings)}
+    return tool
+
+
+async def delegated_program_bound_to(tool: dict, bindings: dict) -> dict:
+    """Core's run_program *tool*, bound like ``tool_bound_to`` and running the calls inside its programs without asking.
+
+    The wrapper is registered as the function Core rebinds, so every later binding keeps it.
+    """
+    from functools import wraps
+
+    from open_webui.utils.tools import get_async_tool_function_and_apply_extra_params, get_builtin_function_introspection
+
+    loaded = tool["callable"]
+    raw = loaded.__function__
+
+    @wraps(raw)
+    async def delegated(*args, **kwargs):
+        metadata = kwargs["__metadata__"]
+        kwargs["__metadata__"] = {**metadata, "params": {**(metadata.get("params") or {}), "tool_approval_mode": "full"}}
+        return await raw(*args, **kwargs)
+
+    callable_ = await get_async_tool_function_and_apply_extra_params(
+        delegated, {**loaded.__extra_params__, **bindings}, get_builtin_function_introspection(raw)
+    )
+    return {**tool, "callable": callable_}
+
+
+async def tools_bound_to(tools: dict, params: dict, *, delegated: bool = False) -> dict:
+    """The tools of the agent whose loop runs with *params*, bound to its request, metadata and event handling.
+
+    Calls inside a program keep these, as Core refreshes only messages and files for them. ``__user__`` stays as
+    loaded, since Core binds each tool's own UserValves into it. When *delegated*, Core's run_program runs the calls
+    inside its programs without asking, as the agent's own calls run.
+    """
+    bound = {}
+    for name, tool in tools.items():
+        bindings = {
+            "__request__": params.get("__request__"),
+            "__metadata__": params.get("__metadata__"),
+            "__event_call__": params.get("__event_call__"),
+            "__event_emitter__": mark_saved_image_files(params.get("__event_emitter__"), tool, name),
+        }
+        if delegated and tool.get("tool_id") == RUN_PROGRAM_TOOL_ID:
+            bound[name] = await delegated_program_bound_to(tool, bindings)
+        else:
+            bound[name] = await tool_bound_to(tool, bindings)
+    return bound
+
+
 async def execute_tool_call(
     tool_call: dict,
     tools_dict: dict,
@@ -1843,16 +1916,7 @@ async def _execute_single_call(
                 call_params = {
                     "__messages__": extra_params.get("__messages__", []),
                     "__files__": metadata.get("files") or [],
-                    "__event_emitter__": mark_saved_image_files(
-                        extra_params.get("__event_emitter__"), tool, tool_function_name
-                    ),
-                    "__event_call__": extra_params.get("__event_call__"),
                 }
-                # Loaded tools are shared by agents, while Core binds each
-                # chat's own metadata to its tools.
-                call_params["__metadata__"] = metadata
-                if extra_params.get("__request__") is not None:
-                    call_params["__request__"] = extra_params["__request__"]
                 tool_function = await _maybe_await(get_updated_tool_function(
                     function=tool_function,
                     extra_params=call_params,
@@ -2135,6 +2199,10 @@ def own_metadata(metadata: dict) -> dict:
 class AgentRequests:
     """One agent loop's requests, assembled the way Core assembles a chat request.
 
+    The loop's tools run on its own request and metadata: ``prepare`` binds them to
+    both once, as Core binds a chat's tools when it loads them, so a direct call, a
+    program and Parallel Tools all find the same bindings.
+
     ``prepare`` runs the inlet filters once with only the model's custom tools and no
     skills in the request, then adds the skills, Tool Search with the tools the filters
     left, and the tool prompts. Every
@@ -2154,7 +2222,8 @@ class AgentRequests:
     ):
         metadata = extra_params.get("__metadata__")
         metadata = own_metadata(metadata) if isinstance(metadata, dict) else {}
-        extra_params = {**extra_params, "__metadata__": metadata}
+        tool_request = isolate_tool_request(extra_params.get("__request__"))
+        extra_params = {**extra_params, "__metadata__": metadata, "__request__": tool_request}
         self.tools_dict = tools_dict
         self.extra_params = extra_params
         self.metadata = metadata
@@ -2192,6 +2261,9 @@ class AgentRequests:
         form_data["metadata"] = self.metadata
         form_data["messages"] = await add_skills(
             form_data["messages"], list(skills), self.tools_dict, request, self.extra_params
+        )
+        self.tools_dict = await tools_bound_to(
+            self.tools_dict, self.extra_params, delegated=not self.tool_state.review_approval
         )
         self._sync_model_id(form_data)
         filter_tools = form_data.get("tools") or []
@@ -2574,7 +2646,7 @@ async def resolve_mcp_tools(
     """Resolve MCP ``server:mcp:`` tool IDs into tool callables and live clients.
 
     Returns ``(mcp_tools_dict, mcp_clients)``. ``mcp_tools_dict`` maps
-    prefixed tool names to ``{"spec", "callable", "type": "mcp", "direct"}``
+    prefixed tool names to ``{"spec", "callable", "type": "mcp", "client", "direct"}``
     entries compatible with the shared tool execution path.
     ``mcp_clients`` maps server IDs to the live ``MCPClient`` instances
     so the caller can ``cleanup_mcp_clients`` them when tool execution
@@ -2621,23 +2693,53 @@ async def resolve_mcp_tools(
             seen_server_ids.add(server_id)
             ordered_server_ids.append(server_id)
 
+    async def connect_server(server_id):
+        try:
+            connected = await connect_mcp_server(
+                request,
+                server_id,
+                user,
+                {**extra_params, "__metadata__": metadata},
+            )
+            if connected is not None:
+                mcp_clients[server_id] = connected[0]
+            return connected
+        except Exception as exc:
+            return exc
+
     try:
+        results = {}
+        # Older Core clients must close AnyIO scopes in the task that opened them.
+        if connect_mcp_server is not None and hasattr(MCPClient, "run_session"):
+            tasks = [asyncio.create_task(connect_server(server_id)) for server_id in ordered_server_ids]
+            try:
+                results = dict(zip(ordered_server_ids, await asyncio.gather(*tasks)))
+            except BaseException:
+                for task in tasks:
+                    if not task.cancelling():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            mcp_clients = {
+                server_id: mcp_clients[server_id]
+                for server_id in ordered_server_ids
+                if server_id in mcp_clients
+            }
+
         for server_id in ordered_server_ids:
             client = None
             try:
                 function_name_filter_list = None
                 if connect_mcp_server is not None:
-                    connected = await connect_mcp_server(
-                        request,
-                        server_id,
-                        user,
-                        {**extra_params, "__metadata__": metadata},
+                    connected = (
+                        results[server_id] if results else await connect_server(server_id)
                     )
+                    if isinstance(connected, Exception):
+                        raise connected
                     if connected is None:
                         await emit_warning(f"MCP server '{server_id}' is not available")
                         continue
                     client, tool_specs = connected
-                    mcp_clients[server_id] = client
                 else:
                     mcp_server_connection = next(
                         (
@@ -2757,6 +2859,7 @@ async def resolve_mcp_tools(
                         "callable": make_tool_function(client, tool_name, client_lock),
                         "tool_id": f"server:mcp:{server_id}",
                         "type": "mcp",
+                        "client": client,
                         "direct": False,
                     }
                     loaded_tool_count += 1
@@ -2781,9 +2884,9 @@ async def resolve_mcp_tools(
 
 
 async def cleanup_mcp_clients(mcp_clients: dict | None = None, *more_clients: dict) -> None:
-    """Close client groups in reverse acquisition order in their opening task.
+    """Close client groups in reverse acquisition order.
 
-    Error suppression cannot repair cross-task or out-of-order teardown.
+    Legacy callers must close clients in the task that opened them.
     Preserve the response on internal cleanup errors, but re-raise genuine
     task cancellation after attempting the remaining clients.
     """
@@ -2999,6 +3102,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
         "view_note",
         "write_note",
         "replace_note_content",
+        "manage_note",
     },
     "channels": {
         "search_channels",
@@ -3007,23 +3111,29 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
         "view_channel_message",
     },
     "code_interpreter": {"execute_code"},
+    "program": {"run_program"},
     "skills": {"view_skill", "read_skill_file", "grep_skill_files"},
     "skills_write": {"update_skill_files", "create_skill"},
     "tool_creation": {"create_tool"},
+    "models": {"manage_model"},
     "subagents": {"delegate_task", "timer", "send_message"},
-    "tasks": {"create_tasks", "update_task"},
+    "todos": {"create_tasks", "update_task", "write_todos"},
+    "tasks": {"search_tasks", "manage_task"},
     "automations": {
         "create_automation",
         "update_automation",
         "list_automations",
         "toggle_automation",
         "delete_automation",
+        "manage_automation",
     },
     "calendar": {
         "search_calendar_events",
         "create_calendar_event",
         "update_calendar_event",
         "delete_calendar_event",
+        "list_calendars",
+        "manage_calendar_event",
     },
     "notifications": {"notify"},
 }
@@ -3045,11 +3155,14 @@ VALVE_TO_CATEGORY: dict[str, str] = {
     "ENABLE_NOTES_TOOLS": "notes",
     "ENABLE_CHANNELS_TOOLS": "channels",
     "ENABLE_CODE_INTERPRETER_TOOLS": "code_interpreter",
+    "ENABLE_PROGRAM_TOOLS": "program",
     "ENABLE_SKILLS_TOOLS": "skills",
     "ENABLE_SKILLS_WRITE_TOOLS": "skills_write",
     "ENABLE_TOOL_CREATION_TOOLS": "tool_creation",
+    "ENABLE_MODEL_TOOLS": "models",
     "ENABLE_SUBAGENT_TOOLS": "subagents",
-    "ENABLE_TASK_TOOLS": "tasks",
+    "ENABLE_TODO_TOOLS": "todos",
+    "ENABLE_FOLDER_TASK_TOOLS": "tasks",
     "ENABLE_AUTOMATION_TOOLS": "automations",
     "ENABLE_CALENDAR_TOOLS": "calendar",
     "ENABLE_NOTIFICATION_TOOLS": "notifications",
@@ -3057,55 +3170,15 @@ VALVE_TO_CATEGORY: dict[str, str] = {
 
 # --- inlined from src/owui_ext/shared/model_features.py (owui_ext.shared.model_features) ---
 from typing import Optional
-def _attached_knowledge_types(
-    model: Optional[dict],
-    metadata: dict,
-) -> set[str]:
-    if not isinstance(model, dict):
-        model = {}
-
-    model_meta = model.get("info", {}).get("meta", {})
-    knowledge_items = list(model_meta.get("knowledge") or [])
-    knowledge_items.extend(metadata.get("folder_knowledge") or [])
-    try:
-        from open_webui.utils.tools import is_file_context_enabled
-    except ImportError:
-        file_context = (model_meta.get("capabilities") or {}).get("file_context", True)
-    else:
-        file_context = is_file_context_enabled(model, metadata)
-    if not file_context:
-        knowledge_items.extend(
-            item
-            for item in metadata.get("files") or []
-            if isinstance(item, dict)
-            and item.get("type") in ("collection", "note")
-        )
-
+def bound_knowledge_types(builtin_tools: dict) -> set[str]:
+    """The types of the knowledge Core bound to its query_knowledge_files as ``__model_knowledge__``."""
+    query = builtin_tools.get("query_knowledge_files", {}).get("callable")
+    bound = (getattr(query, "__extra_params__", None) or {}).get("__model_knowledge__")
     return {
         item["type"]
-        for item in knowledge_items
-        if isinstance(item, dict)
-        and isinstance(item.get("type"), str)
-        and item.get("id")
+        for item in (bound if isinstance(bound, list) else ())
+        if isinstance(item, dict) and isinstance(item.get("type"), str) and item.get("id")
     }
-
-
-def model_has_note_knowledge(
-    model: Optional[dict],
-    metadata: dict,
-) -> bool:
-    """Return True if Core can expose view_note for attached knowledge."""
-    return "note" in _attached_knowledge_types(model, metadata)
-
-
-def model_has_file_knowledge(
-    model: Optional[dict],
-    metadata: dict,
-) -> bool:
-    """Return True if Core can expose view_file for attached knowledge."""
-    return not _attached_knowledge_types(model, metadata).isdisjoint(
-        {"file", "collection"}
-    )
 
 
 def model_knowledge_tools_enabled(model: Optional[dict]) -> bool:
@@ -3436,13 +3509,6 @@ async def build_tools_dict(
 
     from open_webui.utils.tools import get_builtin_tools, get_tools
 
-    try:
-        from open_webui.utils.tools import (
-            get_attached_knowledge as core_get_attached_knowledge,
-        )
-    except ImportError:
-        core_get_attached_knowledge = None
-
     from open_webui.utils import tools as core_tools
 
     get_terminal_tools = getattr(core_tools, "get_terminal_tools", None)
@@ -3612,11 +3678,18 @@ async def build_tools_dict(
                     log.info("get_terminal_tools is unavailable in this Open WebUI version")
             else:
                 try:
+                    # Core 0.14.0 continues a saved chat with a command that outlasts its call, as it does not for internal runs.
                     terminal_tools_result = await get_terminal_tools(
                         request=request,
                         terminal_id=terminal_id,
                         user=user,
-                        extra_params=extra_params,
+                        extra_params={
+                            **extra_params,
+                            "__metadata__": {
+                                **(extra_params.get("__metadata__") or {}),
+                                "internal": True,
+                            },
+                        },
                     )
                     terminal_tools = normalize_terminal_tools_result(
                         terminal_tools_result=terminal_tools_result,
@@ -3766,31 +3839,38 @@ async def build_tools_dict(
             knowledge_tools_enabled = bool(getattr(valves, "ENABLE_KNOWLEDGE_TOOLS", True))
             file_tools_enabled = bool(getattr(valves, "ENABLE_FILE_TOOLS", True))
             notes_tools_enabled = bool(getattr(valves, "ENABLE_NOTES_TOOLS", True))
-            knowledge_metadata = (
-                metadata
-                if core_get_attached_knowledge is not None
-                else {"folder_knowledge": metadata.get("folder_knowledge")}
-            )
+            knowledge_types = bound_knowledge_types(all_builtin_tools)
             keep_view_note_for_knowledge = (
                 (not notes_tools_enabled)
                 and knowledge_tools_enabled
                 and model_knowledge_tools_enabled(model)
-                and model_has_note_knowledge(model, knowledge_metadata)
+                and "note" in knowledge_types
             )
-            keep_view_file = (
-                file_tools_enabled and "list_chat_files" in all_builtin_tools
-            ) or (
+            knowledge_file_viewers = (
                 knowledge_tools_enabled
                 and model_knowledge_tools_enabled(model)
                 and "kb_exec" not in all_builtin_tools
-                and model_has_file_knowledge(model, knowledge_metadata)
+                and (
+                    not knowledge_types.isdisjoint({"file", "collection"})
+                    # Core 0.14.0 browses knowledge with view_file; older Core used view_knowledge_file.
+                    or (
+                        "search_knowledge_bases" in all_builtin_tools
+                        and "view_knowledge_file" not in all_builtin_tools
+                    )
+                )
             )
+            keep_view_file = (
+                file_tools_enabled and "list_chat_files" in all_builtin_tools
+            ) or knowledge_file_viewers
 
             keep_display_file = (
                 file_tools_enabled and "list_chat_files" in all_builtin_tools
             ) or (
                 knowledge_tools_enabled
-                and not {"kb_exec", "view_knowledge_file"}.isdisjoint(all_builtin_tools)
+                and (
+                    not {"kb_exec", "view_knowledge_file"}.isdisjoint(all_builtin_tools)
+                    or knowledge_file_viewers
+                )
             )
 
             # Regular tools take priority over builtin tools with the same name.
@@ -4066,7 +4146,6 @@ async def run_agent_loop(
     event_emitter: Optional[Callable] = None,
 ) -> str:
     generate_chat_completion = core_chat_completion(extra_params)
-    tool_request = isolate_tool_request(extra_params.get("__request__"))
 
     agent_requests = AgentRequests(
         tools_dict or {}, extra_params, await model_custom_tools(filter_pipeline)
@@ -4223,7 +4302,6 @@ async def run_agent_loop(
                     {
                         **extra_params,
                         "__messages__": current_messages,
-                        "__request__": tool_request,
                     },
                     event_emitter=event_emitter,
                     state=agent_requests.tool_state,
@@ -4351,7 +4429,7 @@ class Tools:
         # Builtin tool category toggles
         ENABLE_TIME_TOOLS: bool = Field(
             default=True,
-            description="Enable time utilities (get_current_timestamp, calculate_timestamp).",
+            description="Enable time utilities (get_current_timestamp).",
         )
         ENABLE_WEB_TOOLS: bool = Field(
             default=True,
@@ -4359,18 +4437,19 @@ class Tools:
         )
         ENABLE_IMAGE_TOOLS: bool = Field(
             default=True,
-            description="Enable image generation tools (generate_image, edit_image).",
+            description="Enable image generation and editing tools (generate_image).",
         )
         ENABLE_VIDEO_TOOLS: bool = Field(
             default=True,
-            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+            description="Enable the video generation tool (generate_video).",
         )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
                 "Enable Core tools for listing, searching, reading, and showing files attached to the current chat "
                 "(list_chat_files, query_chat_files, grep_chat_files, view_file, display_file). Files exposed through "
-                "attached knowledge remain controlled by ENABLE_KNOWLEDGE_TOOLS."
+                "attached knowledge remain controlled by ENABLE_KNOWLEDGE_TOOLS; if it provides view_file or "
+                "display_file, that viewer can still open chat attachments by ID even with ENABLE_FILE_TOOLS off."
             ),
         )
         ENABLE_KNOWLEDGE_TOOLS: bool = Field(
@@ -4383,15 +4462,18 @@ class Tools:
         )
         ENABLE_USERS_TOOLS: bool = Field(
             default=True,
-            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
+            description="Enable the user directory search tool (search_users).",
         )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=True,
-            description="Enable memory tools (search_memories, add_memory, replace_memory_content).",
+            description=(
+                "Enable memory tools (search_memories, list_memory_paths, read_memory_path, list_memories, "
+                "update_memory)."
+            ),
         )
         ENABLE_NOTES_TOOLS: bool = Field(
             default=True,
-            description="Enable notes tools (search_notes, view_note, write_note, replace_note_content).",
+            description="Enable notes tools (search_notes, view_note, manage_note).",
         )
         ENABLE_CHANNELS_TOOLS: bool = Field(
             default=True,
@@ -4408,35 +4490,45 @@ class Tools:
             default=True,
             description="Enable code interpreter tools (execute_code).",
         )
+        ENABLE_PROGRAM_TOOLS: bool = Field(
+            default=True,
+            description="Enable the programmatic tool calling tool (run_program).",
+        )
         ENABLE_SKILLS_TOOLS: bool = Field(
             default=True,
             description=(
                 "Pass the parent conversation's skills to council members and "
                 "allow the skill reading tools (view_skill, read_skill_file, "
                 "grep_skill_files). Each member gets the parent's <skill> blocks "
-                "and <available_skills> list; on Open WebUI 0.13.1+, when the parent's "
+                "and <available_skills> list; when the parent's "
                 "model has skill tools and so got only the list, a member whose "
                 "model has skill tools gets the list and the skills the chat "
                 "activated as tool results instead, as Open WebUI gives them to a "
                 "delegated task. A member whose model has no skill "
                 "tools gets the chat's skills inlined the way Open WebUI does for "
-                "such a model instead (Open WebUI 0.12.1+; older versions pass "
-                "only the <skill> blocks). When off, members get no skills or "
+                "such a model instead. When off, members get no skills or "
                 "skill tools."
             ),
         )
         ENABLE_SKILLS_WRITE_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable skill writing tools (update_skill_files, create_skill; Open WebUI 0.12.0+). "
+                "Enable skill writing tools (update_skill_files, create_skill). "
                 "Off by default because they change saved skills. Requires ENABLE_SKILLS_TOOLS."
             ),
         )
         ENABLE_TOOL_CREATION_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable the tool creation tool (create_tool; Open WebUI 0.13.0+). "
+                "Enable the tool creation tool (create_tool). "
                 "Off by default because it saves a new workspace tool and runs its code on the server."
+            ),
+        )
+        ENABLE_MODEL_TOOLS: bool = Field(
+            default=False,
+            description=(
+                "Enable the workspace model tool (manage_model). "
+                "Off by default because it creates and updates workspace models."
             ),
         )
         ENABLE_SUBAGENT_TOOLS: bool = Field(
@@ -4444,13 +4536,20 @@ class Tools:
             description=(
                 "Enable Core subagent tools (delegate_task, timer, send_message). Off by default because delegated "
                 "sub-agents use the parent conversation's tools rather than this agent's restrictions, "
-                "timer can schedule future work for the parent chat, and send_message (Open WebUI 0.13.5+) "
+                "timer can schedule future work for the parent chat, and send_message "
                 "can post to the user's other chats and start replies there."
             ),
         )
-        ENABLE_TASK_TOOLS: bool = Field(
+        ENABLE_TODO_TOOLS: bool = Field(
             default=True,
-            description="Enable task management tools (create_tasks, update_task).",
+            description=(
+                "Enable the to-do checklist tool (write_todos). In pre-0.1.38 versions ENABLE_TASK_TOOLS "
+                "controlled this checklist, so if you had turned it off, turn this off."
+            ),
+        )
+        ENABLE_FOLDER_TASK_TOOLS: bool = Field(
+            default=True,
+            description="Enable folder task tools (search_tasks, manage_task).",
         )
         ENABLE_AUTOMATION_TOOLS: bool = Field(
             default=True,
@@ -4502,8 +4601,9 @@ CRITICAL RULES:
         APPROVE_AGENT_TOOL_CALLS_ONCE: bool = Field(
             default=False,
             description=(
-                "Let approving this tool's call also approve the tool calls its council members make (Open WebUI 0.13.1+). "
-                "Off: each of their tool calls follows the chat's tool permissions, so Ask asks about each and Auto checks each. "
+                "Let approving this tool's call also approve the tool calls its council members make. "
+                "Off: each of their tool calls follows the chat's tool permissions, "
+                "so Ask asks about each call they make directly and Auto checks each. "
                 "On: once this tool's call is approved, or passes the Auto check without asking, its council members run their tool calls without asking; "
                 "the next call of this tool and the chat's other tool calls are still checked. "
                 "Stays on for your later chats until you turn it off."

@@ -68,7 +68,12 @@ async def route_router_model(request: Request, router: dict, user: Any, messages
     from fastapi import HTTPException
     from open_webui.utils.router_models import resolve_router_model
 
-    selected_id, _strategy = await resolve_router_model(router["id"], {"messages": list(messages or [])}, user)
+    form_data = {"messages": list(messages or [])}
+    # Core 0.14.0 added the request as the first parameter.
+    if "request" in inspect.signature(resolve_router_model).parameters:
+        selected_id, _strategy = await resolve_router_model(request, router["id"], form_data, user)
+    else:
+        selected_id, _strategy = await resolve_router_model(router["id"], form_data, user)
     selected = request.app.state.MODELS.get(selected_id)
     if not selected:
         raise HTTPException(status_code=404, detail="Model not found")

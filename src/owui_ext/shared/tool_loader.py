@@ -41,11 +41,7 @@ imports at top level" rule for shared deps.
 from owui_ext.shared.async_utils import maybe_await
 from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, NESTED_EXCLUDED_BUILTIN_IDS, VALVE_TO_CATEGORY
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients, resolve_mcp_tools
-from owui_ext.shared.model_features import (
-    model_has_file_knowledge,
-    model_has_note_knowledge,
-    model_knowledge_tools_enabled,
-)
+from owui_ext.shared.model_features import bound_knowledge_types, model_knowledge_tools_enabled
 from owui_ext.shared.notifications import emit_notification
 from owui_ext.shared.tool_execution import core_version, is_terminal_tool, normalize_terminal_tools_result
 from owui_ext.shared.tool_servers import (
@@ -107,13 +103,6 @@ async def build_tools_dict(
     debug = bool(getattr(valves, "DEBUG", False))
 
     from open_webui.utils.tools import get_builtin_tools, get_tools
-
-    try:
-        from open_webui.utils.tools import (
-            get_attached_knowledge as core_get_attached_knowledge,
-        )
-    except ImportError:
-        core_get_attached_knowledge = None
 
     from open_webui.utils import tools as core_tools
 
@@ -284,11 +273,18 @@ async def build_tools_dict(
                     log.info("get_terminal_tools is unavailable in this Open WebUI version")
             else:
                 try:
+                    # Core 0.14.0 continues a saved chat with a command that outlasts its call, as it does not for internal runs.
                     terminal_tools_result = await get_terminal_tools(
                         request=request,
                         terminal_id=terminal_id,
                         user=user,
-                        extra_params=extra_params,
+                        extra_params={
+                            **extra_params,
+                            "__metadata__": {
+                                **(extra_params.get("__metadata__") or {}),
+                                "internal": True,
+                            },
+                        },
                     )
                     terminal_tools = normalize_terminal_tools_result(
                         terminal_tools_result=terminal_tools_result,
@@ -438,31 +434,38 @@ async def build_tools_dict(
             knowledge_tools_enabled = bool(getattr(valves, "ENABLE_KNOWLEDGE_TOOLS", True))
             file_tools_enabled = bool(getattr(valves, "ENABLE_FILE_TOOLS", True))
             notes_tools_enabled = bool(getattr(valves, "ENABLE_NOTES_TOOLS", True))
-            knowledge_metadata = (
-                metadata
-                if core_get_attached_knowledge is not None
-                else {"folder_knowledge": metadata.get("folder_knowledge")}
-            )
+            knowledge_types = bound_knowledge_types(all_builtin_tools)
             keep_view_note_for_knowledge = (
                 (not notes_tools_enabled)
                 and knowledge_tools_enabled
                 and model_knowledge_tools_enabled(model)
-                and model_has_note_knowledge(model, knowledge_metadata)
+                and "note" in knowledge_types
             )
-            keep_view_file = (
-                file_tools_enabled and "list_chat_files" in all_builtin_tools
-            ) or (
+            knowledge_file_viewers = (
                 knowledge_tools_enabled
                 and model_knowledge_tools_enabled(model)
                 and "kb_exec" not in all_builtin_tools
-                and model_has_file_knowledge(model, knowledge_metadata)
+                and (
+                    not knowledge_types.isdisjoint({"file", "collection"})
+                    # Core 0.14.0 browses knowledge with view_file; older Core used view_knowledge_file.
+                    or (
+                        "search_knowledge_bases" in all_builtin_tools
+                        and "view_knowledge_file" not in all_builtin_tools
+                    )
+                )
             )
+            keep_view_file = (
+                file_tools_enabled and "list_chat_files" in all_builtin_tools
+            ) or knowledge_file_viewers
 
             keep_display_file = (
                 file_tools_enabled and "list_chat_files" in all_builtin_tools
             ) or (
                 knowledge_tools_enabled
-                and not {"kb_exec", "view_knowledge_file"}.isdisjoint(all_builtin_tools)
+                and (
+                    not {"kb_exec", "view_knowledge_file"}.isdisjoint(all_builtin_tools)
+                    or knowledge_file_viewers
+                )
             )
 
             # Regular tools take priority over builtin tools with the same name.

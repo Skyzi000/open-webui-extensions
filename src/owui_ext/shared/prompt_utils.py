@@ -52,14 +52,12 @@ def _append_tool_server_prompts(form_data: dict, extra_params: dict) -> dict:
         msg = {**messages[0]}
         content = msg.get("content", "")
         if isinstance(content, list):
-            msg["content"] = [
-                (
-                    {**item, "text": f"{item['text']}\n{combined}"}
-                    if item.get("type") == "text"
-                    else item
-                )
-                for item in content
-            ]
+            msg["content"] = parts = content.copy()
+            for index in range(len(parts) - 1, -1, -1):
+                item = parts[index]
+                if item.get("type") == "text":
+                    parts[index] = {**item, "text": f"{item['text']}\n{combined}"}
+                    break
         else:
             msg["content"] = f"{content}\n\n{combined}" if content else combined
         messages[0] = msg

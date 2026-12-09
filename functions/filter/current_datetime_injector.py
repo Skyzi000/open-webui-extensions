@@ -3,7 +3,7 @@ title: Current DateTime Injector
 author: Skyzi000
 author_url: https://github.com/Skyzi000/open-webui-extensions
 description: Appends the current date/time to the user's latest message instead of using a built-in system prompt variable such as {{CURRENT_DATETIME}}, which changes the system prompt on every request. The aim is to avoid breaking prompt caching. A system role is available in Valves.
-version: 1.1.0
+version: 1.1.1
 license: MIT
 """
 
@@ -14,30 +14,39 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+try:
+    from open_webui.utils.misc import is_user_text_part  # type: ignore
+except Exception:  # pragma: no cover - Open WebUI before 0.14.0, or outside Open WebUI
+    # Open WebUI 0.14.0 added this match for the attached-files block add_file_context puts before the user's text
+    FILE_CONTEXT_RE = re.compile(r"^<attached_files>\n.*?\n</attached_files>\n\n", re.DOTALL)
 
-# Same match as Open WebUI's /skills:create command, which replaces the whole user message
-SKILLS_CREATE_RE = re.compile(r"/skills:create(?:\s|$)", re.IGNORECASE)
+    def is_user_text_part(item: object) -> bool:
+        return (
+            isinstance(item, dict) and item.get("type") == "text" and not FILE_CONTEXT_RE.fullmatch(item.get("text") or "")
+        )
+
+
+try:
+    from open_webui.utils.misc import get_content_from_message  # type: ignore
+    from open_webui.utils.skills import SKILLS_CREATE_RE  # type: ignore
+except Exception:  # pragma: no cover - Open WebUI before 0.11.4, which has no /skills:create command, or outside Open WebUI
+    get_content_from_message = SKILLS_CREATE_RE = None
 
 
 def is_skills_create_command(message: dict) -> bool:
-    content = message.get("content")
-    if isinstance(content, list):
-        content = next(
-            (part.get("text") for part in content if isinstance(part, dict) and part.get("type") == "text"),
-            None,
-        )
+    """Decided on the text Open WebUI itself reads: it sees through the attached-files block from 0.14.0 on, so an older Open WebUI sends the message on."""
+    if get_content_from_message is None:
+        return False
+    content = get_content_from_message(message)
     return isinstance(content, str) and bool(SKILLS_CREATE_RE.match(content.strip()))
 
 
 def with_appended_text(message: dict, addition: str) -> dict:
-    """Copy of the message with addition appended to its first text part, the one Open WebUI reads as the prompt."""
+    """Copy of the message with addition appended to the text Open WebUI reads as the prompt, after any attached-files block."""
     content = message.get("content")
     if not isinstance(content, list):
         return {**message, "content": f"{content}\n\n{addition}" if content else addition}
-    index = next(
-        (i for i, part in enumerate(content) if isinstance(part, dict) and part.get("type") == "text"),
-        None,
-    )
+    index = next((i for i, part in enumerate(content) if is_user_text_part(part)), None)
     if index is None:
         return {**message, "content": [*content, {"type": "text", "text": addition}]}
     text = content[index].get("text")
@@ -53,7 +62,7 @@ class Filter:
         )
         message_role: Literal["user", "system", "system_after"] = Field(
             default="user",
-            description="Role and position of the injected message. 'user' appends it to the text of the latest user message, wrapped in <SYSTEM_CONTEXT> tags; nothing is injected when that message is a /skills:create command. 'system' inserts it as a system message just before the latest user message. 'system_after' inserts that system message right after the latest user message instead; standard Open WebUI then adds RAG context as a separate user message instead of adding it to the user's message, unless RAG_SYSTEM_CONTEXT is enabled. Open WebUI 0.8.11+ merges all system messages into one at the start of the conversation.",
+            description="Role and position of the injected message. 'user' appends it to the text of the latest user message, wrapped in <SYSTEM_CONTEXT> tags; nothing is injected when that message is a /skills:create command. 'system' inserts it as a system message just before the latest user message. 'system_after' inserts that system message right after the latest user message instead; standard Open WebUI then adds RAG context as a separate user message instead of adding it to the user's message, unless RETRIEVAL_SYSTEM_CONTEXT is enabled. Open WebUI merges all system messages into one at the start of the conversation.",
         )
         pass
 

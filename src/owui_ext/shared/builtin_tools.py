@@ -5,7 +5,8 @@ Two related maps used by plugins that expose category-level on/off Valves:
 * ``BUILTIN_TOOL_CATEGORIES`` -- category name -> set of tool function names
   shipped under that category by Open WebUI. Source of truth: ``open_webui/
   utils/tools.py:get_builtin_tools()``. Update whenever the core ships a new
-  builtin tool.
+  builtin tool. A set also keeps the names that only older Core versions
+  ship, so that one Valve covers a tool Core later renamed or folded away.
 
 * ``VALVE_TO_CATEGORY`` -- ``ENABLE_<X>_TOOLS`` Valves field name -> category
   name. Plugins iterate this to decide which categories to disable based on
@@ -57,6 +58,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
         "view_note",
         "write_note",
         "replace_note_content",
+        "manage_note",
     },
     "channels": {
         "search_channels",
@@ -65,23 +67,29 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
         "view_channel_message",
     },
     "code_interpreter": {"execute_code"},
+    "program": {"run_program"},
     "skills": {"view_skill", "read_skill_file", "grep_skill_files"},
     "skills_write": {"update_skill_files", "create_skill"},
     "tool_creation": {"create_tool"},
+    "models": {"manage_model"},
     "subagents": {"delegate_task", "timer", "send_message"},
-    "tasks": {"create_tasks", "update_task"},
+    "todos": {"create_tasks", "update_task", "write_todos"},
+    "tasks": {"search_tasks", "manage_task"},
     "automations": {
         "create_automation",
         "update_automation",
         "list_automations",
         "toggle_automation",
         "delete_automation",
+        "manage_automation",
     },
     "calendar": {
         "search_calendar_events",
         "create_calendar_event",
         "update_calendar_event",
         "delete_calendar_event",
+        "list_calendars",
+        "manage_calendar_event",
     },
     "notifications": {"notify"},
 }
@@ -103,11 +111,14 @@ VALVE_TO_CATEGORY: dict[str, str] = {
     "ENABLE_NOTES_TOOLS": "notes",
     "ENABLE_CHANNELS_TOOLS": "channels",
     "ENABLE_CODE_INTERPRETER_TOOLS": "code_interpreter",
+    "ENABLE_PROGRAM_TOOLS": "program",
     "ENABLE_SKILLS_TOOLS": "skills",
     "ENABLE_SKILLS_WRITE_TOOLS": "skills_write",
     "ENABLE_TOOL_CREATION_TOOLS": "tool_creation",
+    "ENABLE_MODEL_TOOLS": "models",
     "ENABLE_SUBAGENT_TOOLS": "subagents",
-    "ENABLE_TASK_TOOLS": "tasks",
+    "ENABLE_TODO_TOOLS": "todos",
+    "ENABLE_FOLDER_TASK_TOOLS": "tasks",
     "ENABLE_AUTOMATION_TOOLS": "automations",
     "ENABLE_CALENDAR_TOOLS": "calendar",
     "ENABLE_NOTIFICATION_TOOLS": "notifications",

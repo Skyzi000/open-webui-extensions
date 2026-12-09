@@ -116,7 +116,7 @@ async def test_citations_of_core_parallel_a_nested_agent_and_graphiti_memory_sha
 
     if saves_numbers:
         assert [citation["citation_ids"] for citation in memories] == [[4]]
-        assert sorted(metadata["citation_source_ids"].values()) == [1, 2, 3, 4]
+        assert sorted(number for source, number in metadata["citation_source_ids"].items() if source != "") == [1, 2, 3, 4]
     else:
         assert len(memories) == 1 and "citation_ids" not in memories[0]
 

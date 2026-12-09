@@ -2,9 +2,13 @@
 title: LLM Review
 description: Run a collaborative writing process where multiple persona agents each produce a distinct, original draft — drafting independently, reviewing peers, and revising their own draft across multiple rounds. Returns one divergent draft per persona rather than a merged output. Independent implementation inspired by arXiv:2601.08003 "LLM Review".
 author: https://github.com/skyzi000
-version: 0.5.25
+version: 0.5.26
 license: MIT
 required_open_webui_version: 0.7.0
+
+Requirements:
+- Must run in the Open WebUI server process: it does not load with the Tool Sandbox on
+  (Admin Settings > Features > Tool Sandbox)
 """
 
 import asyncio
@@ -30,11 +34,8 @@ from owui_ext.shared.agent_requests import (
 from owui_ext.shared.async_utils import maybe_await
 from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, VALVE_TO_CATEGORY
 from owui_ext.shared.completion_response import format_chat_completion_error
-from owui_ext.shared.inlet_filters import isolate_tool_request, resolve_model_filter_pipeline, task_route_messages
-from owui_ext.shared.model_features import (
-    model_has_note_knowledge,
-    model_knowledge_tools_enabled,
-)
+from owui_ext.shared.inlet_filters import resolve_model_filter_pipeline, task_route_messages
+from owui_ext.shared.model_features import model_knowledge_tools_enabled
 from owui_ext.shared.notifications import emit_notification
 from owui_ext.shared.prompt_utils import (
     merge_prompt_sections,
@@ -2945,7 +2946,6 @@ async def run_agent_loop(
     from open_webui.models.users import UserModel
 
     generate_chat_completion = core_chat_completion(extra_params)
-    tool_request = isolate_tool_request(extra_params.get("__request__"))
 
     # Prepare user object
     if isinstance(user, dict):
@@ -2992,7 +2992,7 @@ async def run_agent_loop(
         skills,
     )
     tools_dict = agent_requests.tools_dict
-    extra_params = {**extra_params, "__metadata__": agent_requests.metadata}
+    extra_params = agent_requests.extra_params
     iteration = 0
 
     while iteration < max_iterations:
@@ -3239,7 +3239,6 @@ async def run_agent_loop(
                     {
                         **extra_params,
                         "__messages__": current_messages,
-                        "__request__": tool_request,
                     },
                     event_emitter=event_emitter,
                     state=agent_requests.tool_state,
@@ -3430,7 +3429,6 @@ async def run_agent_loop(
                                         {
                                             **extra_params,
                                             "__messages__": current_messages,
-                                            "__request__": tool_request,
                                         },
                                         event_emitter=event_emitter,
                                         state=agent_requests.tool_state,
@@ -3570,7 +3568,7 @@ class Tools:
         ENABLE_TIME_TOOLS: bool = Field(
             default=True,
             description=(
-                "Enable time utilities (get_current_timestamp, calculate_timestamp). "
+                "Enable time utilities (get_current_timestamp). "
                 "NOTE for all ENABLE_*_TOOLS toggles: These can only disable builtin tools; "
                 "they cannot enable tools that are disabled by global admin settings, "
                 "model capabilities, or chat UI features (e.g., web search)."
@@ -3582,18 +3580,19 @@ class Tools:
         )
         ENABLE_IMAGE_TOOLS: bool = Field(
             default=True,
-            description="Enable image generation tools (generate_image, edit_image).",
+            description="Enable image generation and editing tools (generate_image).",
         )
         ENABLE_VIDEO_TOOLS: bool = Field(
             default=True,
-            description="Enable the video generation tool (generate_video; Open WebUI 0.13.4+).",
+            description="Enable the video generation tool (generate_video).",
         )
         ENABLE_FILE_TOOLS: bool = Field(
             default=True,
             description=(
                 "Enable Core tools for listing, searching, reading, and showing files attached to the current chat "
                 "(list_chat_files, query_chat_files, grep_chat_files, view_file, display_file). Files exposed through "
-                "attached knowledge remain controlled by ENABLE_KNOWLEDGE_TOOLS."
+                "attached knowledge remain controlled by ENABLE_KNOWLEDGE_TOOLS; if it provides view_file or "
+                "display_file, that viewer can still open chat attachments by ID even with ENABLE_FILE_TOOLS off."
             ),
         )
         ENABLE_KNOWLEDGE_TOOLS: bool = Field(
@@ -3606,13 +3605,14 @@ class Tools:
         )
         ENABLE_USERS_TOOLS: bool = Field(
             default=True,
-            description="Enable the user directory search tool (search_users; Open WebUI 0.13.4+).",
+            description="Enable the user directory search tool (search_users).",
         )
         ENABLE_MEMORY_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable memory tools (search_memories, add_memory, "
-                "replace_memory_content). Off by default for LLM Review: review "
+                "Enable memory tools (search_memories, list_memory_paths, "
+                "read_memory_path, list_memories, update_memory). "
+                "Off by default for LLM Review: review "
                 "agents occasionally dump their drafts into long-term memory "
                 "instead of submitting them via submit_draft/submit_review, "
                 "polluting it. Turn on only if review agents genuinely need to "
@@ -3622,8 +3622,8 @@ class Tools:
         ENABLE_NOTES_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable notes tools (search_notes, view_note, write_note, "
-                "replace_note_content). Off by default for LLM Review: review "
+                "Enable notes tools (search_notes, view_note, manage_note). "
+                "Off by default for LLM Review: review "
                 "agents will otherwise persist drafts as notes instead of "
                 "submitting them via submit_draft/submit_review. Turn on only "
                 "if review agents should read/modify the user's notes."
@@ -3649,22 +3649,33 @@ class Tools:
             default=True,
             description="Enable code interpreter tools (execute_code).",
         )
+        ENABLE_PROGRAM_TOOLS: bool = Field(
+            default=True,
+            description="Enable the programmatic tool calling tool (run_program).",
+        )
         ENABLE_SKILLS_TOOLS: bool = Field(
             default=True,
-            description="Pass the parent conversation's skills to review agents and allow the skill reading tools (view_skill, read_skill_file, grep_skill_files). Each agent gets the parent's <skill> blocks and <available_skills> list; on Open WebUI 0.13.1+, when the parent's model has skill tools and so got only the list, an agent whose model has skill tools gets the list and the skills the chat activated as tool results instead, as Open WebUI gives them to a delegated task. An agent whose model has no skill tools gets the chat's skills inlined the way Open WebUI does for such a model instead (Open WebUI 0.12.1+; older versions pass only the <skill> blocks). When off, agents get no skills or skill tools.",
+            description="Pass the parent conversation's skills to review agents and allow the skill reading tools (view_skill, read_skill_file, grep_skill_files). Each agent gets the parent's <skill> blocks and <available_skills> list; when the parent's model has skill tools and so got only the list, an agent whose model has skill tools gets the list and the skills the chat activated as tool results instead, as Open WebUI gives them to a delegated task. An agent whose model has no skill tools gets the chat's skills inlined the way Open WebUI does for such a model instead. When off, agents get no skills or skill tools.",
         )
         ENABLE_SKILLS_WRITE_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable skill writing tools (update_skill_files, create_skill; Open WebUI 0.12.0+). "
+                "Enable skill writing tools (update_skill_files, create_skill). "
                 "Off by default because they change saved skills. Requires ENABLE_SKILLS_TOOLS."
             ),
         )
         ENABLE_TOOL_CREATION_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable the tool creation tool (create_tool; Open WebUI 0.13.0+). "
+                "Enable the tool creation tool (create_tool). "
                 "Off by default because it saves a new workspace tool and runs its code on the server."
+            ),
+        )
+        ENABLE_MODEL_TOOLS: bool = Field(
+            default=False,
+            description=(
+                "Enable the workspace model tool (manage_model). "
+                "Off by default because it creates and updates workspace models."
             ),
         )
         ENABLE_SUBAGENT_TOOLS: bool = Field(
@@ -3674,9 +3685,16 @@ class Tools:
                 "agents from starting nested or scheduled work, or messaging other chats, outside the review flow."
             ),
         )
-        ENABLE_TASK_TOOLS: bool = Field(
+        ENABLE_TODO_TOOLS: bool = Field(
             default=False,
-            description="Enable task management tools (create_tasks, update_task).",
+            description=(
+                "Enable the to-do checklist tool (write_todos). In pre-0.5.26 versions ENABLE_TASK_TOOLS "
+                "controlled this checklist, so if you had turned it on, turn this on."
+            ),
+        )
+        ENABLE_FOLDER_TASK_TOOLS: bool = Field(
+            default=False,
+            description="Enable folder task tools (search_tasks, manage_task).",
         )
         ENABLE_AUTOMATION_TOOLS: bool = Field(
             default=False,
@@ -3780,7 +3798,7 @@ CRITICAL RULES:
                 "(prefers-color-scheme), which is wrong whenever the OS theme and "
                 "the OWUI theme differ.\n\n"
                 "Two ways to make 'auto' work correctly:\n"
-                "  (1) In OWUI, open Settings > Interface and turn ON "
+                "  (1) In OWUI, open Settings > Preferences and turn ON "
                 "'iframe Sandbox Allow Same Origin' — our iframe can then read "
                 "OWUI's theme directly and even follow live theme switches.\n"
                 "  (2) Or simply set this valve to 'light' / 'dark' to match "
@@ -3861,8 +3879,9 @@ CRITICAL RULES:
         APPROVE_AGENT_TOOL_CALLS_ONCE: bool = Field(
             default=False,
             description=(
-                "Let approving this tool's call also approve the tool calls its agents make (Open WebUI 0.13.1+). "
-                "Off: each of their tool calls follows the chat's tool permissions, so Ask asks about each and Auto checks each. "
+                "Let approving this tool's call also approve the tool calls its agents make. "
+                "Off: each of their tool calls follows the chat's tool permissions, "
+                "so Ask asks about each call they make directly and Auto checks each. "
                 "On: once this tool's call is approved, or passes the Auto check without asking, its agents run their tool calls without asking; "
                 "the next call of this tool and the chat's other tool calls are still checked. "
                 "Stays on for your later chats until you turn it off."
