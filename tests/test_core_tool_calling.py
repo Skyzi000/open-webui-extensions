@@ -7,7 +7,12 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
-from core_features import CONNECTIONS_SETTING, ID_KEY, needs_direct_connections, patch_core_machines
+from core_features import (
+    CONNECTIONS_SETTING, ID_KEY, needs_direct_connections, needs_tether_device, needs_tether_without_device_sockets,
+    patch_core_machines,
+)
+from terminal_server import open_terminal
+from tether_device import tether_device
 from open_webui.utils import middleware
 
 import test_core_agent_loops as h
@@ -298,8 +303,28 @@ async def test_tool_search_by_embeddings_gets_the_request_and_user(monkeypatch, 
     assert any('"name": "lookup"' in result or '"name":"lookup"' in result for result in tool_results(sent))
 
 
+@needs_tether_device
 @pytest.mark.parametrize("entry", h.ENTRIES)
 async def test_a_personal_tether_terminal_reaches_the_children(monkeypatch, entry):
+    commands = []
+    terminal = open_terminal("device", commands, "Instructions from the device")
+    async with tether_device("loop-user", {"open_terminal": terminal}) as device:
+        sent, _, _ = await h.run_entry(
+            monkeypatch, entry, h.calling(("run_command", {"command": "pwd"})), settings={CONNECTIONS_SETTING: []},
+            parent_metadata={**h.ENTRY_METADATA, ID_KEY: f"tether:{device.connection_id}"},
+            valves={"ENABLE_TERMINAL_TOOLS": True},
+        )
+
+    assert any("run_command" in body["tools"] for body in sent)
+    assert any("Instructions from the device" in str(body["messages"]) for body in sent)
+    assert commands and set(commands) == {("device", "loop-user", "pwd")}
+
+
+@needs_tether_without_device_sockets
+@pytest.mark.parametrize("entry", h.ENTRIES)
+async def test_a_personal_tether_terminal_reaches_the_children_where_core_lists_it_without_a_device_socket(
+    monkeypatch, entry,
+):
     terminal_id = "tether:device"
     loader = AsyncMock(return_value={})
     patch_core_machines(

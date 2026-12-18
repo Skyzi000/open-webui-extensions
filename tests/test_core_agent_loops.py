@@ -25,6 +25,7 @@ from core_features import (
     patch_core_machines,
 )
 from open_webui.tools import builtin
+from terminal_server import terminal_server
 
 import llm_review
 import multi_model_council
@@ -625,7 +626,7 @@ async def run_entry(
     parent = {"id": "parent", "owned_by": "arena", "info": {"meta": {"model_ids": ["child"], "voice_avatar": voice_avatar}}}
     models = {"parent": parent, "child": child, **(extra_models or {})}
     request = Request({
-        "type": "http", "app": SimpleNamespace(state=SimpleNamespace(MODELS=models)),
+        "type": "http", "app": SimpleNamespace(state=SimpleNamespace(MODELS=models, redis=None, MACHINES=[])),
         "state": {
             "metadata": parent_metadata if parent_metadata is not None else {"model_id": "parent"},
             **({"direct": True, "model": models["child"]} if direct else {}),
@@ -2142,12 +2143,19 @@ async def test_shortened_direct_tool_dispatches_the_original_operation_id(monkey
 NORMALIZES_MACHINE_ID = callable(getattr(machines, "normalize_machine_id", None))
 
 
+def machine_connections(server, *names, **config):
+    """Core's saved connections to the *names* machines of *server*, with *config* such as their access grants."""
+    return [
+        {"id": name, "name": name, "url": server.url(name), "auth_type": "none", "config": config} for name in names
+    ]
+
+
 @pytest.mark.parametrize("form, metadata, selected", [
     ({"terminal_id": "legacy"}, {}, "legacy"),
     ({"metadata": {"terminal_id": "nested"}}, {}, "nested"),
     ({}, {"terminal_id": "legacy"}, "legacy"),
-    pytest.param({"machine_id": "", "terminal_id": "stale"}, {}, "", marks=needs_machines),
-    pytest.param({}, {"machine_id": "", "terminal_id": "stale"}, "", marks=needs_machines),
+    pytest.param({"machine_id": "", "terminal_id": "legacy"}, {}, "", marks=needs_machines),
+    pytest.param({}, {"machine_id": "", "terminal_id": "legacy"}, "", marks=needs_machines),
     pytest.param(
         {"terminal_id": "", "metadata": {"terminal_id": "nested"}}, {}, "nested",
         marks=pytest.mark.skipif(NORMALIZES_MACHINE_ID, reason="Core normalizes terminal_id to machine_id"),
@@ -2156,17 +2164,28 @@ NORMALIZES_MACHINE_ID = callable(getattr(machines, "normalize_machine_id", None)
 async def test_children_load_the_machines_tools_under_either_name_and_honor_an_empty_machine_id(
     monkeypatch, form, metadata, selected,
 ):
-    loader = AsyncMock(return_value={})
-    patch_core_machines(monkeypatch, tools=loader)
+    async with terminal_server(legacy=None, nested=None) as server:
+        await run_entry(
+            monkeypatch, "sub_agent", calling(("run_command", {"command": "pwd"})), regular_tools=loop_tools,
+            skill_context="", settings={CONNECTIONS_SETTING: machine_connections(server, "legacy", "nested")},
+            parent_metadata={**ENTRY_METADATA, **metadata}, request_body=json.dumps(form).encode(),
+        )
 
-    # Core before 0.13.4 lets the loader run only for a listed connection.
-    await run_entry(
-        monkeypatch, "sub_agent", answer, regular_tools=loop_tools, skill_context="",
-        settings={CONNECTIONS_SETTING: [{"id": "legacy"}, {"id": "nested"}]},
-        parent_metadata={**ENTRY_METADATA, **metadata}, request_body=json.dumps(form).encode(),
-    )
+    assert server.commands == ([(selected, "loop-user", "pwd")] if selected else [])
 
-    assert [call.kwargs[ID_KEY] for call in loader.await_args_list] == ([selected] if selected else [])
+
+@pytest.mark.parametrize("granted", [True, False])
+async def test_children_run_a_machines_tools_only_when_core_grants_the_user_the_machine(monkeypatch, granted):
+    grants = [{"principal_type": "user", "principal_id": "loop-user", "permission": "read"}] if granted else []
+    async with terminal_server(term=None) as server:
+        sent, _, _ = await run_entry(
+            monkeypatch, "sub_agent", calling(("run_command", {"command": "pwd"})), role="user",
+            settings={CONNECTIONS_SETTING: machine_connections(server, "term", access_grants=grants)},
+            parent_metadata={**ENTRY_METADATA, ID_KEY: "term"},
+        )
+
+    assert any("run_command" in body["tools"] for body in sent) is granted
+    assert server.commands == ([("term", "loop-user", "pwd")] if granted else [])
 
 
 @needs_machines
@@ -2183,27 +2202,31 @@ async def test_children_load_the_machines_tools_under_either_name_and_honor_an_e
     ({"metadata": {"terminal_id": "old"}}, None, "old"),
 ])
 async def test_empty_body_machine_does_not_revive_nested_tools_or_agents_md(monkeypatch, entry, form, metadata_id, selected):
-    probe = loop_tools()["ping"]
-    loader = AsyncMock(return_value={"terminal_probe": {**probe, "spec": {**probe["spec"], "name": "terminal_probe"}}})
-
-    async def agents_md(request, user, metadata, extra_params):
-        return f"Instructions from {metadata['machine_id']}"
-
-    patch_core_machines(monkeypatch, tools=loader, agents_md=agents_md)
-    sent, _, _ = await run_entry(
-        monkeypatch, entry, answer, regular_tools=loop_tools, valves={"ENABLE_TERMINAL_TOOLS": True},
-        parent_metadata=ENTRY_METADATA | ({"machine_id": metadata_id} if metadata_id is not None else {}),
-        request_body=json.dumps(form).encode(),
-    )
-    assert {call.kwargs["machine_id"] for call in loader.await_args_list} == ({selected} if selected else set())
-    assert any("terminal_probe" in body["tools"] for body in sent) is bool(selected)
+    agents_md = {machine: f"Instructions from {machine}" for machine in ("old", "folder-default")}
+    async with terminal_server(**agents_md) as server:
+        sent, _, _ = await run_entry(
+            monkeypatch, entry, calling(("run_command", {"command": "pwd"})), regular_tools=loop_tools,
+            valves={"ENABLE_TERMINAL_TOOLS": True}, settings={CONNECTIONS_SETTING: machine_connections(server, *agents_md)},
+            parent_metadata=ENTRY_METADATA | ({"machine_id": metadata_id} if metadata_id is not None else {}),
+            request_body=json.dumps(form).encode(),
+        )
+    assert {machine for machine, _, _ in server.commands} == ({selected} if selected else set())
+    assert any("run_command" in body["tools"] for body in sent) is bool(selected)
     assert {machine for body in sent for message in body["messages"]
-            for machine in re.findall(r"Instructions from ([\w-]+)", message["content"])} == (
+            for machine in re.findall(r"Instructions from ([\w-]+)", message["content"] or "")} == (
         {selected} if selected else set()
     )
 
 
-@pytest.mark.parametrize("selection", ["changed", None, ""])
+@pytest.mark.skipif(not hasattr(machines, helper("agents_md")), reason="Core before 0.11.4 loads no machine AGENTS.md")
+@pytest.mark.parametrize("selection", [
+    "changed",
+    pytest.param(None, marks=pytest.mark.skipif(
+        not hasattr(importlib.import_module("open_webui.utils.middleware"), "ENABLE_TOOL_SERVERS"),
+        reason="Core before 0.12.0 cannot turn tool servers off",
+    )),
+    "",
+])
 async def test_sub_agent_uses_core_machine_selection_instead_of_the_raw_body(monkeypatch, selection):
     from open_webui.utils import middleware
 
@@ -2211,13 +2234,6 @@ async def test_sub_agent_uses_core_machine_selection_instead_of_the_raw_body(mon
     model = child_of("")
     request = parallel_request(model)
     request._body = json.dumps(raw).encode()
-    loader = AsyncMock(return_value={})
-    agents_md = AsyncMock(return_value="Machine instructions")
-    patch_core_machines(monkeypatch, tools=loader, agents_md=agents_md, json=AsyncMock(return_value=None))
-    if hasattr(middleware, "get_terminal_connections"):
-        connections = AsyncMock(return_value=[{"id": value} for value in ("old", "changed")])
-        patch_core_machines(monkeypatch, connections=connections)
-        monkeypatch.setattr(middleware, "get_terminal_connections", connections)
     filters = middleware.process_filter_functions
 
     async def change_machine(**kwargs):
@@ -2230,21 +2246,23 @@ async def test_sub_agent_uses_core_machine_selection_instead_of_the_raw_body(mon
         monkeypatch.setattr(middleware, "ENABLE_TOOL_SERVERS", False)
     else:
         monkeypatch.setattr(middleware, "process_filter_functions", change_machine)
-    metadata = await core_chat_tools(monkeypatch, request, make_user("admin"), model, form=raw)
-    if selection == "":
-        assert metadata[ID_KEY] in ("", None)
-        metadata[ID_KEY] = ""
-    else:
-        assert metadata[ID_KEY] == selection
-    loader.reset_mock()
-    agents_md.reset_mock()
+    agents_md = {machine: f"Instructions from {machine}" for machine in ("old", "changed")}
+    async with terminal_server(**agents_md) as server:
+        connections = {CONNECTIONS_SETTING: machine_connections(server, *agents_md)}
+        keep_core_config(monkeypatch, connections)
+        metadata = await core_chat_tools(monkeypatch, request, make_user("admin"), model, form=raw)
+        assert metadata[ID_KEY] in (("", None) if selection == "" else (selection,))
 
-    await run_entry(
-        monkeypatch, "sub_agent", answer, parent_metadata=metadata, request_body=request._body,
+        sent, _, _ = await run_entry(
+            monkeypatch, "sub_agent", calling(("run_command", {"command": "pwd"})), settings=connections,
+            parent_metadata=metadata, request_body=request._body,
+        )
+
+    assert server.commands == ([(selection, "loop-user", "pwd")] if selection else [])
+    assert {machine for body in sent for message in body["messages"]
+            for machine in re.findall(r"Instructions from ([\w-]+)", message["content"] or "")} == (
+        {selection} if selection else set()
     )
-
-    assert [call.kwargs[ID_KEY] for call in loader.await_args_list] == ([selection] if selection else [])
-    assert agents_md.await_count == bool(selection)
 
 
 needs_core_skill_overview = pytest.mark.skipif(
@@ -3910,7 +3928,7 @@ def parallel_request(*models):
     from starlette.requests import Request
 
     request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(
-        MODELS={model["id"]: model for model in models},
+        MODELS={model["id"]: model for model in models}, redis=None, MACHINES=[],
     )), "state": {}})
     request._body = b"{}"
     return request
@@ -4956,36 +4974,23 @@ async def test_parallel_tools_run_the_builtins_core_gave_the_chat(monkeypatch, c
 
 @pytest.mark.parametrize("chat", [pytest.param("arena", marks=needs_arena_models), pytest.param("router", marks=needs_router_models)])
 async def test_parallel_tools_run_the_chats_tool_where_a_withheld_terminal_tool_shares_its_name(monkeypatch, chat):
-    keep_core_config(monkeypatch, {CONNECTIONS_SETTING: [{"id": "term", "url": "https://terminal.invalid"}]})
-    terminal_commands = []
-
-    async def get_terminal_tools(*args, **kwargs):
-        async def run_command(command: str = ""):
-            terminal_commands.append(command)
-            return "terminal:" + command
-
-        return {"run_command": {
-            "type": "terminal", "tool_id": f"{ID_PREFIX}term", "callable": run_command,
-            "spec": {"name": "run_command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
-        }}
-
-    # Core lists the machine's skills from the server before loading tools.
-    patch_core_machines(monkeypatch, tools=get_terminal_tools, json=AsyncMock(return_value=None))
     arena = {"id": "arena", "owned_by": "arena", "info": {"meta": {"model_ids": ["picked"]}}}
     router, router_config = router_model("router", "picked")
     if chat == "router":
         keep_core_config(monkeypatch, {"router.models": [router_config]})
     first = {"arena": arena, "router": router}[chat]
     picked = {"id": "picked", "owned_by": "openai", "info": {"meta": {"capabilities": {"terminal": False}}}}
-    metadata = await core_chat_tools(
-        monkeypatch, parallel_request(first, picked), make_user("admin"), first,
-        workspace={"workspace": workspace_tool("run_command", "workspace:")},
-        **{ID_KEY: "term"}, form={ID_KEY: "term"},
-    )
-    assert metadata["tools"]["run_command"]["tool_id"] == "workspace"
+    async with terminal_server(term=None) as server:
+        keep_core_config(monkeypatch, {CONNECTIONS_SETTING: machine_connections(server, "term")})
+        metadata = await core_chat_tools(
+            monkeypatch, parallel_request(first, picked), make_user("admin"), first,
+            workspace={"workspace": workspace_tool("run_command", "workspace:")},
+            **{ID_KEY: "term"}, form={ID_KEY: "term"},
+        )
+        assert metadata["tools"]["run_command"]["tool_id"] == "workspace"
 
-    assert await call_parallel(metadata, ("run_command", {"command": "pwd"})) == ["workspace:pwd"]
-    assert terminal_commands == []
+        assert await call_parallel(metadata, ("run_command", {"command": "pwd"})) == ["workspace:pwd"]
+    assert server.commands == []
 
 
 async def test_parallel_tools_keep_the_names_core_gave_colliding_tools(monkeypatch):
@@ -5006,40 +5011,22 @@ async def test_parallel_tools_keep_the_names_core_gave_colliding_tools(monkeypat
 
 
 @pytest.mark.parametrize(
-    ("saved", "passed", "excluded"),
-    [
-        ("terminal:term", "machine:term", True),
-        ("machine:term", "terminal:term", True),
-        ("machine:term", "machine:term", True),
-        ("terminal:other", "machine:term", False),
-    ],
+    ("saved", "excluded"), [("terminal:term", True), ("machine:term", True), ("terminal:other", False)],
 )
-async def test_parallel_tools_exclude_a_machines_tools_saved_under_either_id_prefix(monkeypatch, saved, passed, excluded):
-    keep_core_config(monkeypatch, {CONNECTIONS_SETTING: [{"id": "term", "url": "https://terminal.invalid"}]})
-    terminal_commands = []
-
-    async def get_terminal_tools(*args, **kwargs):
-        async def run_command(command: str = ""):
-            terminal_commands.append(command)
-            return "terminal:" + command
-
-        return {"run_command": {
-            "type": "terminal", "tool_id": passed, "callable": run_command,
-            "spec": {"name": "run_command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
-        }}
-
-    patch_core_machines(monkeypatch, tools=get_terminal_tools, json=AsyncMock(return_value=None))
+async def test_parallel_tools_exclude_a_machines_tools_saved_under_either_id_prefix(monkeypatch, saved, excluded):
     chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
-    metadata = await core_chat_tools(
-        monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model,
-        valves={"EXCLUDED_TOOL_IDS": saved}, **{ID_KEY: "term"}, form={ID_KEY: "term"},
-    )
-    assert metadata["tools"]["run_command"]["tool_id"] == passed
+    async with terminal_server(term=None) as server:
+        keep_core_config(monkeypatch, {CONNECTIONS_SETTING: machine_connections(server, "term")})
+        metadata = await core_chat_tools(
+            monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model,
+            valves={"EXCLUDED_TOOL_IDS": saved}, **{ID_KEY: "term"}, form={ID_KEY: "term"},
+        )
+        assert metadata["tools"]["run_command"]["tool_id"] == f"{ID_PREFIX}term"
 
-    [result] = await call_parallel(metadata, ("run_command", {"command": "pwd"}))
+        [result] = await call_parallel(metadata, ("run_command", {"command": "pwd"}))
 
     assert ("'run_command' not found" in result) is excluded
-    assert terminal_commands == ([] if excluded else ["pwd"])
+    assert server.commands == ([] if excluded else [("term", "loop-user", "pwd")])
 
 
 async def test_parallel_tools_available_ids_only_narrow_the_chats_tools(monkeypatch):

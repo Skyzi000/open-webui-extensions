@@ -83,6 +83,13 @@ CORE_PRE_RESOLVES_ARENA = callable(_process_chat_payload) and "arena_model_ids" 
 needs_router_models = pytest.mark.skipif(
     not _module_exists("open_webui.utils.router_models"), reason="Core before 0.13.5 has no router models"
 )
+needs_tether_device = pytest.mark.skipif(
+    not hasattr(_tether, "Connection"), reason="Core before 0.13.4 holds a Tether device's socket in another form",
+)
+needs_tether_without_device_sockets = pytest.mark.skipif(
+    _tether is None or hasattr(_tether, "Connection"),
+    reason="Only Core 0.13.1 to 0.13.3 has personal terminals but no device socket a test can hold",
+)
 needs_tether_models = pytest.mark.skipif(
     not hasattr(_optional_module("open_webui.routers.openai"), "get_tether_model"),
     reason="Core before 0.13.4 lists no Tether models",
