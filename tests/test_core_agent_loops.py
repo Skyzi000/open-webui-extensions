@@ -26,6 +26,7 @@ from core_features import (
 )
 from open_webui.tools import builtin
 from terminal_server import terminal_server
+from tether_device import tether_device
 
 import llm_review
 import multi_model_council
@@ -4819,52 +4820,71 @@ async def test_council_and_review_check_arena_access(monkeypatch, entry, denied,
     assert checked and checked == expected * (len(checked) // len(expected))
 
 
+TETHER_SERVICE = "lmstudio"
+TETHER_CONNECTION = {"type": "openai", "name": "LM Studio", "service": TETHER_SERVICE}
+DEVICE_REPLY = {"choices": [{"message": {"content": json.dumps({"vote": "B", "reasoning": "answered through Tether"})}}]}
+DEVICE_DRAFT = "Draft written through Tether"
+
+
+def openai_device_app(model_ids):
+    """An OpenAI-compatible server on the user's device: ``/models`` lists *model_ids*; ``/chat/completions`` answers."""
+    from aiohttp import web
+
+    async def models(_):
+        return web.json_response({"data": [{"id": model_id} for model_id in model_ids]})
+
+    async def completions(request):
+        names = tool_names(await request.json())
+        submitted = names & {"submit_draft", "submit_review"}
+        response = answer({"tools": names}, ("submit_draft", {"draft": DEVICE_DRAFT})) if submitted else DEVICE_REPLY
+        return web.json_response(response)
+
+    app = web.Application()
+    app.router.add_get("/models", models)
+    app.router.add_post("/chat/completions", completions)
+    return app
+
+
+def users_tether_device(model_ids):
+    """The harness user's Tether device, serving *model_ids* through one OpenAI-compatible connection."""
+    return tether_device("loop-user", {TETHER_SERVICE: openai_device_app(model_ids)}, connections=[TETHER_CONNECTION])
+
+
 @needs_tether_models
 @pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
-@pytest.mark.parametrize("offline", [False, True])
-async def test_shared_models_run_without_listing_tether_connections(monkeypatch, entry, offline):
-    from open_webui.routers import openai as core_openai
+async def test_shared_models_run_without_listing_tether_connections(monkeypatch, entry):
     from open_webui.utils import models as core_models
 
-    list_tether_models = core_openai.get_tether_models
-    await list_tether_models.cache.clear()
-    list_models = AsyncMock(wraps=list_tether_models)
-    list_connections = AsyncMock(return_value=[], side_effect=RuntimeError("Tether unavailable") if offline else None)
-    monkeypatch.setattr(core_openai, "get_tether_models", list_models)
-    monkeypatch.setattr(core_openai, "get_tether_connections", list_connections)
     monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
         side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
     ))
     valves, entry_kwargs = configured_with(entry, "left", "plain")
-    try:
-        results = []
+    results = []
+    async with users_tether_device(["tether-model"]) as device:
         sent, _, _ = await run_entry(
             monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
             extra_models=PLAIN_MODELS, results=results,
         )
-        assert {"left", "plain"} <= {body["model"] for body in sent}, results
-        list_models.assert_not_awaited()
-        list_connections.assert_not_awaited()
-    finally:
-        await list_tether_models.cache.clear()
+
+    assert {"left", "plain"} <= {body["model"] for body in sent}, results
+    assert device.requests == []
 
 
 @needs_tether_models
 @pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
 async def test_unknown_model_error_still_lists_other_tether_models(monkeypatch, entry):
-    from open_webui.routers import openai as core_openai
     from open_webui.utils import models as core_models
 
-    monkeypatch.setattr(core_openai, "get_tether_models", AsyncMock(return_value={"tether-model": {"id": "tether-model"}}))
     monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
         side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
     ))
     valves, entry_kwargs = configured_with(entry, "missing", "plain")
     results = []
-    sent, _, _ = await run_entry(
-        monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
-        extra_models=PLAIN_MODELS, results=results,
-    )
+    async with users_tether_device(["tether-model"]) as device:
+        sent, _, _ = await run_entry(
+            monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
+            extra_models=PLAIN_MODELS, results=results,
+        )
 
     [result] = results
     error = json.loads(result)
@@ -4872,56 +4892,74 @@ async def test_unknown_model_error_still_lists_other_tether_models(monkeypatch, 
     assert error["unknown_models"] == ["missing"]
     assert {"plain", "tether-model"} <= set(error["available_models"])
     assert not sent
+    assert {(request["method"], request["path"]) for request in device.requests} == {("GET", "/models")}
 
 
 @needs_tether_models
 @pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
-async def test_a_model_only_the_users_tether_lists_runs_council_and_review_with_its_model_info(monkeypatch, entry):
+async def test_a_model_only_the_users_tether_lists_runs_council_and_review_through_their_tether(monkeypatch, entry):
     from open_webui.routers import openai as core_openai
     from open_webui.utils import models as core_models
 
-    tether_model = {"id": "tether-model", "owned_by": "openai", "info": {"meta": {"builtinTools": {"time": False}}}}
-    monkeypatch.setattr(core_openai, "get_tether_models", AsyncMock(return_value={"tether-model": tether_model}))
     monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
         side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
     ))
     valves, entry_kwargs = configured_with(entry, "tether-model", "plain")
-    sent, _, _ = await run_entry(
-        monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
-        extra_models=PLAIN_MODELS, skill_context="",
-    )
+    models, results = [], []
+    async with users_tether_device(["tether-model"]) as device:
+        sent, _, _ = await run_entry(
+            monkeypatch, entry, answer, core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
+            extra_models=PLAIN_MODELS, skill_context="", settings={"openai.enable": True},
+            routed={"tether-model": core_openai.generate_chat_completion},
+            observe=lambda _type, _form, extra_params, _request: models.append(extra_params["__model__"]),
+            results=results,
+        )
 
+    assert {
+        (
+            model.get("id"), model.get("owner_id"), model.get("connection_type"), model.get("base_url"),
+            model.get("service"), "info" in model,
+        )
+        for model in models if model.get("id") == "tether-model"
+    } == {("tether-model", "loop-user", "local", f"tether://{device.connection_id}", TETHER_SERVICE, False)}
+    relayed = [json.loads(request["body"]) for request in device.requests if request["path"] == "/chat/completions"]
+    assert relayed and {body["model"] for body in relayed} == {"tether-model"}
+    assert any("get_current_timestamp" in tool_names(body) for body in relayed)
     assert any("get_current_timestamp" in body["tools"] for body in sent if body["model"] == "plain")
-    assert all("get_current_timestamp" not in body["tools"] for body in sent if body["model"] == "tether-model")
-    assert any(body["model"] == "tether-model" for body in sent)
+    result = json.loads(results[0])
+    if entry == "multi_model_council":
+        assert result["members"]["tether-model"]["vote"] == "B"
+    else:
+        assert result["final_drafts"]["tether-model"]["draft"] == DEVICE_DRAFT
 
 
 @needs_tether_models
 @pytest.mark.parametrize("entry", ["multi_model_council", "llm_review"])
 async def test_a_tether_model_never_stands_in_for_a_shared_model_the_user_may_not_open(monkeypatch, entry):
-    from open_webui.routers import openai as core_openai
     from open_webui.utils import models as core_models
 
+    monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
+        side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
+    ))
     private = {"id": "m", "owned_by": "openai", "info": {"meta": {}}}
     own = {"id": "plain", "owned_by": "openai", "info": {"id": "plain-row", "user_id": "loop-user", "meta": {}}}
     chat = {"id": "parent", "owned_by": "arena", "info": {
         "id": "parent-row", "user_id": "loop-user", "meta": {"model_ids": ["child"]},
     }}
-    monkeypatch.setattr(core_openai, "get_tether_models", AsyncMock(return_value={"m": {**private, "owner_id": "u1"}}))
-    monkeypatch.setattr(core_models, "get_all_models", AsyncMock(
-        side_effect=lambda request, **_: list(request.app.state.MODELS.values()),
-    ))
     valves, entry_kwargs = configured_with(entry, "m", "plain")
     results = []
 
-    sent, _, _ = await run_entry(
-        monkeypatch, entry, answer, role="user", core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
-        extra_models={"m": private, "plain": own, "parent": chat}, results=results, skill_context="",
-    )
+    async with users_tether_device(["m"]) as device:
+        sent, _, _ = await run_entry(
+            monkeypatch, entry, answer, role="user", core_model_list=True, valves=valves, entry_kwargs=entry_kwargs,
+            extra_models={"m": private, "plain": own, "parent": chat}, results=results, skill_context="",
+        )
 
     error = json.loads(results[0])
     assert error["error"] == "Unknown model IDs." and "m" in error["unknown_models"]
+    assert "m" not in error["available_models"]
     assert sent == []
+    assert {request["path"] for request in device.requests} == {"/models"}
 
 
 @needs_create_tool
