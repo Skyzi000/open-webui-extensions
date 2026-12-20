@@ -2,7 +2,7 @@
 title: LLM Review
 description: Run a collaborative writing process where multiple persona agents each produce a distinct, original draft — drafting independently, reviewing peers, and revising their own draft across multiple rounds. Returns one divergent draft per persona rather than a merged output. Independent implementation inspired by arXiv:2601.08003 "LLM Review".
 author: https://github.com/skyzi000
-version: 0.5.26
+version: 0.5.27
 license: MIT
 required_open_webui_version: 0.7.0
 
@@ -44,9 +44,9 @@ from owui_ext.shared.prompt_utils import (
 )
 from owui_ext.shared.status_text import truncate_status
 from owui_ext.shared.tool_execution import (
+    ToolCallState,
     append_tool_result_images,
     assistant_turn,
-    call_targets,
     execute_direct_tool_call,
     execute_tool_call,
     normalize_terminal_tools_result,
@@ -144,8 +144,9 @@ class PersonaItem(BaseModel):
 # allow-same-origin by default (see FullHeightIframe.svelte:16 /
 # ResponseMessage.svelte:707 — gated behind a user setting). Without
 # same-origin, ``parent.document`` access throws SecurityError and we
-# fall back to ``prefers-color-scheme``, which follows the OS — WRONG
-# whenever the user's OS theme and their OWUI theme disagree.
+# fall back to ``prefers-color-scheme``, which can follow the color-scheme
+# the embedding page gives the iframe or the OS theme — WRONG whenever
+# that differs from the user's OWUI theme.
 #
 # Users hitting that mismatch can set UserValves.RICH_PROGRESS_THEME to
 # 'light' or 'dark' to force the correct palette.
@@ -253,7 +254,7 @@ def _render_shell_html(
     }
     shell_marker = f"<!--llm-review-shell:{tag}-->"
     # Design trade-off (see backend socket/main.py: embeds append to DB):
-    # Open WebUI cannot REPLACE or CLEAR a message's embeds from a Tool; the
+    # Open WebUI before 0.9.3 cannot REPLACE or CLEAR a message's embeds from a Tool; its
     # socket handler always prepends new embeds to the stored list. After
     # finalize, DB therefore ends up as [final_html, shell_html]. To avoid
     # visual clutter on reload, this shell stays height:0 unless a postMessage
@@ -469,10 +470,9 @@ def _render_shell_html(
         "<pre class=\"tc-pre\">${esc(String(result))}</pre></div>`;"
         "};"
         # renderToolCall: Open WebUI-style collapsible tool invocation.
-        # Mirrors core ToolCallDisplay.svelte — running shows a spinning
-        # indicator + \"Executing <name>...\", done shows a checkmark +
-        # \"View Result from <name>\". Args/Result appear only when
-        # populated. data-oid keyed by tool-call id so the user's expand
+        # Running shows a spinning indicator + \"Executing <name>...\",
+        # done shows a checkmark + \"View Result from <name>\". Args/Result
+        # appear only when populated. data-oid keyed by tool-call id so the user's expand
         # state survives rerenders (openSet/seen sets below).
         "const renderToolCall=(x)=>{"
         "const st=x.status||'running';"
@@ -2954,7 +2954,7 @@ async def run_agent_loop(
         user_obj = user
 
     custom_tools = (
-        await model_custom_tools(filter_pipeline) if send_model_custom_tools else []
+        await model_custom_tools(request, filter_pipeline) if send_model_custom_tools else []
     )
     agent_requests = AgentRequests(
         tools_dict, extra_params, custom_tools, submission_tool_names, display_labels=display_labels
@@ -3258,10 +3258,7 @@ async def run_agent_loop(
                     }
                 )
 
-                if (
-                    submission_tool_names.intersection(call_targets(tool_call, tools_dict))
-                    and not agent_requests.tool_state.round_error
-                ):
+                if result.get("stopped"):
                     submission_tool_fired = True
                     break
 
@@ -3340,6 +3337,10 @@ async def run_agent_loop(
         final_messages.append({"role": "user", "content": final_user_content})
 
     agent_requests.metadata["sub_agent_iteration"] = iteration + 1
+    agent_requests.tool_state = ToolCallState(
+        own_tools=agent_requests.tool_state.own_tools,
+        review_approval=agent_requests.tool_state.review_approval,
+    )
     form_data = await agent_requests.next_form(
         filter_pipeline,
         copy.deepcopy(final_messages),
@@ -3622,11 +3623,27 @@ class Tools:
         ENABLE_NOTES_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable notes tools (search_notes, view_note, manage_note). "
+                "Enable notes tools (search_notes, manage_note). "
                 "Off by default for LLM Review: review "
                 "agents will otherwise persist drafts as notes instead of "
                 "submitting them via submit_draft/submit_review. Turn on only "
                 "if review agents should read/modify the user's notes."
+            ),
+        )
+        ENABLE_CANVAS_TOOLS: bool = Field(
+            default=False,
+            description=(
+                "Enable canvas tools (search_canvases, manage_canvas). "
+                "Off by default for LLM Review: review agents could otherwise "
+                "persist drafts on canvases instead of submitting them via submit_draft/submit_review."
+            ),
+        )
+        ENABLE_ARTIFACT_TOOLS: bool = Field(
+            default=False,
+            description=(
+                "Enable artifact tools (search_artifacts, manage_artifact). "
+                "Off by default for LLM Review: review agents could otherwise "
+                "save drafts as artifacts instead of submitting them via submit_draft/submit_review."
             ),
         )
         ENABLE_CHANNELS_TOOLS: bool = Field(
@@ -3667,8 +3684,10 @@ class Tools:
         ENABLE_TOOL_CREATION_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable the tool creation tool (create_tool). "
-                "Off by default because it saves a new workspace tool and runs its code on the server."
+                "Enable workspace tool creation (create_tool or manage_tool). "
+                "With manage_tool, agents can also view the source code of tools the user can edit "
+                "and update those tools. This applies even if the setting was already on. "
+                "Off by default because saving a tool runs its code on the server."
             ),
         )
         ENABLE_MODEL_TOOLS: bool = Field(
@@ -3794,9 +3813,8 @@ CRITICAL RULES:
                 "Why 'auto' can fail: OWUI renders our iframe with "
                 "sandbox=allow-scripts and, by default, WITHOUT allow-same-origin, "
                 "which blocks us from probing the parent's html.dark class. "
-                "'auto' then falls back to the OS preference "
-                "(prefers-color-scheme), which is wrong whenever the OS theme and "
-                "the OWUI theme differ.\n\n"
+                "'auto' then falls back to prefers-color-scheme, which can "
+                "follow the OS theme instead of the OWUI theme.\n\n"
                 "Two ways to make 'auto' work correctly:\n"
                 "  (1) In OWUI, open Settings > Preferences and turn ON "
                 "'iframe Sandbox Allow Same Origin' — our iframe can then read "
@@ -4341,7 +4359,7 @@ CRITICAL RULES:
 
         # Share tools and terminal/direct prompts per resolved target, while
         # each logical loop keeps its own Arena choice and filter context.
-        tools_cache: dict[str, tuple[dict, Optional[str], list[str], Optional[str]]] = {}
+        tools_cache: dict[str, tuple[dict, Optional[str], list[str], Optional[str], bool]] = {}
         all_mcp_clients: list[dict[str, Any]] = []
         rounds_data: list[dict] = []
         # current_drafts: latest body for each agent, updated on every
@@ -4382,7 +4400,7 @@ CRITICAL RULES:
 
         async def ensure_tools(
             filter_pipeline: dict,
-        ) -> tuple[dict, Optional[str], list[str], Optional[str]]:
+        ) -> tuple[dict, Optional[str], list[str], Optional[str], bool]:
             real_model_id = filter_pipeline["model_id"]
             cached = tools_cache.get(real_model_id)
             if cached is not None:
@@ -4424,6 +4442,7 @@ CRITICAL RULES:
                 terminal_prompt,
                 list(direct_prompts),
                 scratch_extra_params.get("__terminal_agents_md__"),
+                bool(scratch_extra_params.get("__note_chat_without_tool_search__")),
             )
             tools_cache[real_model_id] = cached
             return cached
@@ -4433,11 +4452,13 @@ CRITICAL RULES:
             terminal_prompt: Optional[str],
             direct_prompts: list[str],
             terminal_agents_md: Optional[str],
+            without_tool_search: bool,
         ) -> dict:
             params = {
                 **extra_params,
                 "__model__": member_model,
                 "__metadata__": isolate_chat_context(metadata),
+                "__note_chat_without_tool_search__": without_tool_search,
             }
             if terminal_prompt:
                 params["__terminal_system_prompt__"] = terminal_prompt
@@ -4462,11 +4483,11 @@ CRITICAL RULES:
                     ),
                 )
                 await check_resolved_model_access(request, agent_model[agent_id], filter_pipeline["model"], user)
-                tools_dict, terminal_prompt, direct_prompts, agents_md = await ensure_tools(
+                tools_dict, terminal_prompt, direct_prompts, agents_md, without_tool_search = await ensure_tools(
                     filter_pipeline
                 )
                 member_extra_params = make_member_extra_params(
-                    filter_pipeline["model"], terminal_prompt, direct_prompts, agents_md
+                    filter_pipeline["model"], terminal_prompt, direct_prompts, agents_md, without_tool_search
                 )
                 member_extra_params["__metadata__"]["model_id"] = filter_pipeline["model_id"]
                 return filter_pipeline, tools_dict, member_extra_params

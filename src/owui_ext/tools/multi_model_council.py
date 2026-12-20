@@ -2,7 +2,7 @@
 title: Multi Model Council
 description: Run a multi-model council decision with majority vote. Each council member operates independently, can use tools (web search, knowledge bases, etc.) for analysis, and returns their vote with reasoning.
 author: https://github.com/skyzi000
-version: 0.1.38
+version: 0.1.39
 license: MIT
 required_open_webui_version: 0.7.0
 
@@ -206,7 +206,7 @@ async def run_agent_loop(
     generate_chat_completion = core_chat_completion(extra_params)
 
     agent_requests = AgentRequests(
-        tools_dict or {}, extra_params, await model_custom_tools(filter_pipeline)
+        tools_dict or {}, extra_params, await model_custom_tools(request, filter_pipeline)
     )
 
     current_messages = await agent_requests.prepare(
@@ -531,7 +531,15 @@ class Tools:
         )
         ENABLE_NOTES_TOOLS: bool = Field(
             default=True,
-            description="Enable notes tools (search_notes, view_note, manage_note).",
+            description="Enable notes tools (search_notes, manage_note).",
+        )
+        ENABLE_CANVAS_TOOLS: bool = Field(
+            default=True,
+            description="Enable canvas tools (search_canvases, manage_canvas).",
+        )
+        ENABLE_ARTIFACT_TOOLS: bool = Field(
+            default=True,
+            description="Enable artifact tools (search_artifacts, manage_artifact).",
         )
         ENABLE_CHANNELS_TOOLS: bool = Field(
             default=True,
@@ -578,8 +586,10 @@ class Tools:
         ENABLE_TOOL_CREATION_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable the tool creation tool (create_tool). "
-                "Off by default because it saves a new workspace tool and runs its code on the server."
+                "Enable workspace tool creation (create_tool or manage_tool). "
+                "With manage_tool, agents can also view the source code of tools the user can edit "
+                "and update those tools. This applies even if the setting was already on. "
+                "Off by default because saving a tool runs its code on the server."
             ),
         )
         ENABLE_MODEL_TOOLS: bool = Field(

@@ -10,6 +10,7 @@ import importlib.util
 import inspect
 import json
 import re
+import typing
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,12 +18,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 from core_features import (
-    CONNECTIONS_SETTING, CORE_PRE_RESOLVES_ARENA, ID_KEY, ID_PREFIX, helper, machines, make_user,
-    needs_arena_models, needs_direct_connections, needs_legacy_arena_access,
+    CONNECTIONS_SETTING, CORE_GIVES_EACH_REPLY_ITS_MODEL_ID, CORE_GIVES_NOTE_CHATS_ONLY_NOTE_TOOLS, CORE_PRE_RESOLVES_ARENA,
+    CORE_SENDS_A_MODELS_CUSTOM_TOOLS, ID_KEY, ID_PREFIX, helper,
+    machines, make_user, needs_arena_models, needs_direct_connections, needs_legacy_arena_access,
     needs_builtin_native_gate, needs_builtin_note_gate, needs_builtin_session_gate,
     needs_last_tool_result, needs_machines, needs_no_direct_connections, needs_reasoning_field, needs_router_models,
-    needs_send_message, needs_tether_models, needs_users_tools, needs_video_tools, needs_visualizations,
-    patch_core_machines,
+    needs_routing_before_the_payload, needs_send_message, needs_tether_models,
+    needs_users_tools, needs_video_tools, needs_visualizations, patch_core_machines, saved_user,
 )
 from open_webui.tools import builtin
 from terminal_server import terminal_server
@@ -85,9 +87,9 @@ def loop_tools():
     }
 
 
-def tool_call(name, arguments=None):
+def tool_call(name, arguments=None, call_id=None):
     return {"choices": [{"message": {"content": "", "tool_calls": [{
-        "id": name, "type": "function",
+        "id": call_id or name, "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments or {})},
     }]}}]}
 
@@ -567,9 +569,9 @@ def test_inline_skill_tags_are_inherited_for_both_core_shapes(tag, skill_id):
     assert sub_agent.extract_skill_ids(messages) == [skill_id]
 
 
-async def call_entry(entry, valves=None, **kwargs):
+async def call_entry(entry, valves=None, instance=None, **kwargs):
     module = importlib.import_module("sub_agent" if entry == "parallel_sub_agents" else entry)
-    tool = module.Tools()
+    tool = instance or module.Tools()
     if module is sub_agent:
         tool.valves.ENABLE_CONTEXT_COMPACTION = False
         tool.valves.LARGE_TOOL_RESULT_MODE = "raw"
@@ -608,6 +610,7 @@ async def run_entry(
     inlet=None, request_filter=None, observe=None, parent_metadata=None, valves=None, bound_tools=None,
     extra_models=None, event_call=None, direct=False, user_valves=None, event_emitter=None, request_state=None,
     entry_kwargs=None, request_body=b"{}", role="admin", core_model_list=False, results=None, routed=None,
+    instance=None,
 ):
     from starlette.requests import Request
     from open_webui.models.config import Config
@@ -682,7 +685,7 @@ async def run_entry(
     if child_params is not None:
         await Models.insert_new_model(ModelForm(id="child", name="Child", meta={}, params=child_params), "loop-user")
     try:
-        result = await call_entry(entry, valves, **{
+        result = await call_entry(entry, valves, instance, **{
             "__request__": request, "__model__": parent,
             "__user__": {**make_user(role).model_dump(), "valves": user_valves or {}},
             "__event_call__": event_call or AsyncMock(),
@@ -835,12 +838,42 @@ async def test_child_custom_tools_param_is_sent_after_its_loaded_tools(monkeypat
     )
 
     review_requests = [body for body in sent if "submit_review" in body["tools"]]
-    agent_requests = [body for body in sent if body["raw_tools"] and body not in review_requests]
+    agent_requests = [
+        body for body in sent if (body["raw_tools"] or not CORE_SENDS_A_MODELS_CUSTOM_TOOLS) and body not in review_requests
+    ]
     assert agent_requests
     for body in agent_requests:
-        assert body["raw_tools"][-1] == web_search
+        if CORE_SENDS_A_MODELS_CUSTOM_TOOLS:
+            assert body["raw_tools"][-1] == web_search
+        else:
+            assert web_search not in body["raw_tools"]
     assert bool(review_requests) == (entry == "llm_review")
     assert not any(web_search in body["raw_tools"] for body in review_requests)
+
+
+CORE_SKIPS_HIDDEN_PRESETS = hasattr(importlib.import_module("open_webui.utils.access_control"), "get_model_info")
+PRESET_LISTINGS = {"hidden": ("upstream", {}), "preset": ("upstream", {"preset": True}), "own": (None, {})}
+
+
+async def save_child(params, base_model_id):
+    from open_webui.models.models import ModelForm, Models
+
+    await Models.insert_new_model(
+        ModelForm(id="child", name="Child", base_model_id=base_model_id, meta={}, params=params), "loop-user"
+    )
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("listing", sorted(PRESET_LISTINGS))
+async def test_child_custom_tools_come_only_from_the_saved_model_core_reads_for_its_id(monkeypatch, entry, listing):
+    web_search = {"type": "web_search"}
+    base_model_id, listed = PRESET_LISTINGS[listing]
+    await save_child({"custom_params": {"tools": [web_search]}}, base_model_id)
+    sent, _, _ = await run_entry(monkeypatch, entry, answer, extra_models={"child": {**child_model(), **listed}})
+
+    expected = CORE_SENDS_A_MODELS_CUSTOM_TOOLS and (listing != "hidden" or not CORE_SKIPS_HIDDEN_PRESETS)
+    agent_requests = [body for body in sent if (body["raw_tools"] or not expected) and "submit_review" not in body["tools"]]
+    assert agent_requests and all((web_search in body["raw_tools"]) is expected for body in agent_requests)
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -858,9 +891,11 @@ async def test_inlet_filters_see_only_the_custom_tools_and_theirs_are_sent_last(
         monkeypatch, entry, answer, inlet=inlet, child_params={"custom_params": {"tools": [web_search]}},
     )
 
-    assert [web_search] in seen
-    assert all(tools in (None, [web_search]) for tools in seen)
+    custom = [web_search] if CORE_SENDS_A_MODELS_CUSTOM_TOOLS else None
+    assert custom in seen
+    assert all(tools in (None, custom) for tools in seen)
     assert sent and all(body["raw_tools"][-1] == added for body in sent)
+    assert any(web_search in body["raw_tools"] for body in sent) is CORE_SENDS_A_MODELS_CUSTOM_TOOLS
     for body in sent:
         if web_search in body["raw_tools"]:
             assert body["raw_tools"][-2:] == [web_search, added]
@@ -1183,7 +1218,7 @@ async def test_final_request_without_original_tools_strips_empty_tools_after_fil
         return form
 
     sent, _, _ = await run_entry(
-        monkeypatch, entry, lookup_first, parent_metadata=ENTRY_METADATA,
+        monkeypatch, entry, lookup_first, parent_metadata={**ENTRY_METADATA},
         request_filter=request_filter, valves={"MAX_ITERATIONS": 1, "ENABLE_USERS_TOOLS": False},
     )
     final = [body for body in sent if called(body, "lookup")]
@@ -1456,6 +1491,20 @@ async def test_sub_agent_summary_request_names_the_summary_model(monkeypatch, en
     summaries = [body for body in sent if body["metadata"].get("task") == "sub_agent_summary"]
     assert summaries
     assert all(body["model"] == "summarizer" and body["model_id"] == "summarizer" for body in summaries)
+
+
+@pytest.mark.parametrize("entry", SUB_AGENT_ENTRIES)
+@pytest.mark.parametrize("listing", sorted(PRESET_LISTINGS))
+async def test_sub_agent_compaction_counts_only_the_system_prompt_core_reads_for_its_id(monkeypatch, entry, listing):
+    base_model_id, listed = PRESET_LISTINGS[listing]
+    await save_child({"system": "Preset briefing. " * 1500}, base_model_id)
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, lookup_rounds_then_answer(4), regular_tools=loop_tools, valves=COMPACTION_VALVES,
+        extra_models={"child": {**child_model(capabilities={"builtin_tools": False}), **listed}},
+    )
+
+    expected = listing != "hidden" or not CORE_SKIPS_HIDDEN_PRESETS
+    assert any(body["metadata"].get("task") == "sub_agent_summary" for body in sent) is expected
 
 
 @pytest.mark.parametrize("entry", SUB_AGENT_ENTRIES)
@@ -1926,7 +1975,10 @@ def reconnecting_browser(monkeypatch):
         if event["type"] == "confirmation":
             if to == "old":
                 sessions.clear()
-                sessions["new"] = {"id": "loop-user", "chat_ids": ["saved-chat"], "last_seen_at": time.time()}
+                sessions["new"] = {
+                    "id": "loop-user", "chat_ids": ["saved-chat"], "rooms": ["chat:saved-chat"],
+                    "last_seen_at": time.time(),
+                }
                 await asyncio.sleep(10)
             return True
         if data.get("session_id") != to:
@@ -2165,7 +2217,7 @@ def machine_connections(server, *names, **config):
 async def test_children_load_the_machines_tools_under_either_name_and_honor_an_empty_machine_id(
     monkeypatch, form, metadata, selected,
 ):
-    async with terminal_server(legacy=None, nested=None) as server:
+    async with saved_user(), terminal_server(legacy=None, nested=None) as server:
         await run_entry(
             monkeypatch, "sub_agent", calling(("run_command", {"command": "pwd"})), regular_tools=loop_tools,
             skill_context="", settings={CONNECTIONS_SETTING: machine_connections(server, "legacy", "nested")},
@@ -2178,7 +2230,7 @@ async def test_children_load_the_machines_tools_under_either_name_and_honor_an_e
 @pytest.mark.parametrize("granted", [True, False])
 async def test_children_run_a_machines_tools_only_when_core_grants_the_user_the_machine(monkeypatch, granted):
     grants = [{"principal_type": "user", "principal_id": "loop-user", "permission": "read"}] if granted else []
-    async with terminal_server(term=None) as server:
+    async with saved_user("user"), terminal_server(term=None) as server:
         sent, _, _ = await run_entry(
             monkeypatch, "sub_agent", calling(("run_command", {"command": "pwd"})), role="user",
             settings={CONNECTIONS_SETTING: machine_connections(server, "term", access_grants=grants)},
@@ -2204,7 +2256,7 @@ async def test_children_run_a_machines_tools_only_when_core_grants_the_user_the_
 ])
 async def test_empty_body_machine_does_not_revive_nested_tools_or_agents_md(monkeypatch, entry, form, metadata_id, selected):
     agents_md = {machine: f"Instructions from {machine}" for machine in ("old", "folder-default")}
-    async with terminal_server(**agents_md) as server:
+    async with saved_user(), terminal_server(**agents_md) as server:
         sent, _, _ = await run_entry(
             monkeypatch, entry, calling(("run_command", {"command": "pwd"})), regular_tools=loop_tools,
             valves={"ENABLE_TERMINAL_TOOLS": True}, settings={CONNECTIONS_SETTING: machine_connections(server, *agents_md)},
@@ -2248,10 +2300,10 @@ async def test_sub_agent_uses_core_machine_selection_instead_of_the_raw_body(mon
     else:
         monkeypatch.setattr(middleware, "process_filter_functions", change_machine)
     agents_md = {machine: f"Instructions from {machine}" for machine in ("old", "changed")}
-    async with terminal_server(**agents_md) as server:
+    async with saved_user() as user, terminal_server(**agents_md) as server:
         connections = {CONNECTIONS_SETTING: machine_connections(server, *agents_md)}
         keep_core_config(monkeypatch, connections)
-        metadata = await core_chat_tools(monkeypatch, request, make_user("admin"), model, form=raw)
+        metadata = await core_chat_tools(monkeypatch, request, user, model, form=raw)
         assert metadata[ID_KEY] in (("", None) if selection == "" else (selection,))
 
         sent, _, _ = await run_entry(
@@ -2626,7 +2678,13 @@ async def test_child_builtin_tools_follow_cores_outer_gate(monkeypatch, entry, w
 
 @needs_builtin_note_gate
 @pytest.mark.parametrize("entry", ENTRIES)
-async def test_child_builtin_tools_keep_cores_note_chat_exception(monkeypatch, entry):
+@pytest.mark.parametrize("notes_tools", [
+    True,
+    pytest.param(False, marks=pytest.mark.skipif(
+        not CORE_GIVES_NOTE_CHATS_ONLY_NOTE_TOOLS, reason="Core that gives note chats its other builtins too",
+    )),
+])
+async def test_child_builtin_tools_keep_cores_note_chat_exception(monkeypatch, entry, notes_tools):
     from open_webui.models.chats import Chats
 
     async def get_chat(chat_id):
@@ -2635,17 +2693,22 @@ async def test_child_builtin_tools_keep_cores_note_chat_exception(monkeypatch, e
     reader = "get_chat_metadata_by_id" if hasattr(Chats, "get_chat_metadata_by_id") else "get_chat_by_id"
     monkeypatch.setattr(Chats, reader, get_chat)
     metadata = {**ENTRY_METADATA, "session_id": None, "params": {"function_calling": "legacy"}}
-    child = child_model(capabilities={"builtin_tools": False})
-    has_time = []
+    attached = {} if notes_tools else {"knowledge": [{"type": "note", "id": "note", "name": "Plan"}]}
+    child = child_model(capabilities={"builtin_tools": False}, **attached)
+    offered = []
     for chat_id in ("note-chat", "ordinary-chat"):
         sent, _, _ = await run_entry(
             monkeypatch, entry, answer, parent_metadata={**metadata, "chat_id": chat_id},
-            extra_models={"child": child}, valves={"ENABLE_TIME_TOOLS": True},
+            extra_models={"child": child}, settings={"notes.enable": True},
+            valves={"ENABLE_TIME_TOOLS": True, "ENABLE_NOTES_TOOLS": notes_tools, **(
+                {} if notes_tools else {"ENABLE_KNOWLEDGE_TOOLS": True}
+            )},
         )
         children = [body for body in sent if body["model"] == "child" and body["metadata"]["task"] != "magi_arbitrator"]
         assert children
-        has_time.append("get_current_timestamp" in children[0]["tools"])
-    assert has_time == [True, False]
+        offered.append(set(children[0]["tools"]) & {"get_current_timestamp", *NOTE_CHAT_TOOLS})
+    note_chat_tools = NOTE_CHAT_TOOLS | (set() if CORE_GIVES_NOTE_CHATS_ONLY_NOTE_TOOLS else {"get_current_timestamp"})
+    assert offered == [note_chat_tools if notes_tools else set(), set()]
 
 
 @pytest.mark.skipif(
@@ -2670,7 +2733,7 @@ async def test_child_note_check_reads_only_the_chat_metadata_as_core_does(monkey
     monkeypatch.setattr(Chats, "get_chat_by_id", record_full_read)
     metadata = {**ENTRY_METADATA, "session_id": None, "params": {"function_calling": "legacy"}}
     child = child_model(capabilities={"builtin_tools": False})
-    has_time = []
+    offered = []
     for internal_meta in ({"internal": True, "type": "note"}, None):
         chat = await Chats.insert_new_chat(
             f"note-check-{uuid.uuid4()}", "files-user", ChatForm(chat={"history": {"messages": {}}}),
@@ -2679,15 +2742,62 @@ async def test_child_note_check_reads_only_the_chat_metadata_as_core_does(monkey
         try:
             sent, _, _ = await run_entry(
                 monkeypatch, entry, answer, parent_metadata={**metadata, "chat_id": chat.id},
-                extra_models={"child": child}, valves={"ENABLE_TIME_TOOLS": True},
+                extra_models={"child": child}, settings={"notes.enable": True},
+                valves={"ENABLE_TIME_TOOLS": True, "ENABLE_NOTES_TOOLS": True},
             )
         finally:
             await Chats.delete_chat_by_id(chat.id)
         children = [body for body in sent if body["model"] == "child" and body["metadata"]["task"] != "magi_arbitrator"]
         assert children
-        has_time.append("get_current_timestamp" in children[0]["tools"])
-    assert has_time == [True, False]
+        offered.append(set(children[0]["tools"]) & {"get_current_timestamp", *NOTE_CHAT_TOOLS})
+    assert offered == [NOTE_CHAT_TOOLS | (set() if CORE_GIVES_NOTE_CHATS_ONLY_NOTE_TOOLS else {"get_current_timestamp"}), set()]
     assert full_reads == []
+
+
+@needs_tool_search
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("defer_builtins", [False, True], ids=["builtins-listed", "builtins-deferred"])
+@pytest.mark.parametrize("chat_kind, builtins_on", [("note", False), ("note", True), ("ordinary", False), ("ordinary", True)])
+async def test_children_use_tool_search_in_a_chat_exactly_where_core_does(
+    monkeypatch, entry, defer_builtins, chat_kind, builtins_on,
+):
+    import uuid
+    from open_webui.models.chats import ChatForm, Chats
+    from open_webui.utils import chat as core_chat
+
+    settings = {**TOOL_SEARCH_SETTINGS, "chat.tool_search.defer_builtin_tools": defer_builtins, "notes.enable": True}
+    capabilities = {"builtin_tools": builtins_on}
+    model = {"id": "chat", "owned_by": "openai", "info": {"meta": {"capabilities": capabilities}}}
+    async with saved_user() as user:
+        chat = await Chats.insert_new_chat(
+            f"tool-search-{uuid.uuid4()}", user.id, ChatForm(chat={"history": {"messages": {}}}),
+            internal_meta={"internal": True, "type": "note"} if chat_kind == "note" else None,
+        )
+        try:
+            sent, _, _ = await run_entry(
+                monkeypatch, entry, answer, regular_tools=loop_tools, settings=settings,
+                parent_metadata={**ENTRY_METADATA, "chat_id": chat.id},
+                extra_models={"child": child_model(capabilities=capabilities)}, valves={"ENABLE_NOTES_TOOLS": True},
+            )
+            keep_core_config(monkeypatch, settings)
+            await core_chat_tools(monkeypatch, parallel_request(model), user, model, chat_id=chat.id)
+        finally:
+            await Chats.delete_chat_by_id(chat.id)
+
+    call = core_chat.generate_openai_chat_completion.call_args
+    core_offered = {tool["function"]["name"] for tool in (call.kwargs.get("form_data") or call.args[1])["tools"]}
+    children = [
+        body for body in sent
+        if body["model"] == "child" and body["metadata"].get("task") != "magi_arbitrator" and "submit_review" not in body["tools"]
+    ]
+    assert children
+
+    def search_and_notes(offered):
+        return "search_tools" in offered, "call_tool" in offered, offered & NOTE_CHAT_TOOLS
+
+    searched = chat_kind != "note" or builtins_on or not CORE_GIVES_NOTE_CHATS_ONLY_NOTE_TOOLS
+    assert search_and_notes(core_offered)[0] is searched
+    assert all(search_and_notes(set(body["tools"])) == search_and_notes(core_offered) for body in children)
 
 
 @needs_core_skill_tools
@@ -2702,7 +2812,7 @@ async def test_child_builtin_tools_gate_also_blocks_legacy_view_skill_registrati
 
 
 def calls_in_order(*steps):
-    """Make each (name, arguments) call in turn while the loop offers it, then answer."""
+    """Make each (name, arguments[, call id]) call in turn while the loop offers it, then answer."""
     def respond(body):
         done = sum(message["role"] == "tool" for message in body["messages"])
         if done < len(steps) and steps[done][0] in body["tools"]:
@@ -3564,6 +3674,17 @@ def note_edit(note_id, content="new"):
     return "replace_note_content", {"note_id": note_id, "content": content}
 
 
+NOTE_READER = "view_note" if hasattr(builtin, "view_note") else "manage_note"
+NOTE_CHAT_TOOLS = {"search_notes", NOTE_READER}
+
+
+def note_view(note_id):
+    """The builtin call that reads a note on the running Core."""
+    if NOTE_READER == "view_note":
+        return "view_note", {"note_id": note_id}
+    return "manage_note", {"method": "view", "note_id": note_id}
+
+
 @pytest.mark.skipif(
     not hasattr(importlib.import_module("open_webui.models.notes"), "NotePageConflict"),
     reason="Core before 0.12.5 lets replace_note_content edit unread notes",
@@ -3579,7 +3700,7 @@ async def test_children_edit_notes_only_after_reading_them_themselves(monkeypatc
     edit_tool, edit_arguments = note_edit(note.id)
     steps = [(edit_tool, edit_arguments)]
     if not parent_read:
-        steps.insert(0, ("view_note", {"note_id": note.id}))
+        steps.insert(0, (*note_view(note.id), "read"))
     pages = (note.data or {}).get("pages") or [{}]
     try:
         sent, _, _ = await run_entry(
@@ -3620,7 +3741,7 @@ async def test_a_childs_note_reads_through_parallel_tools_stay_its_own(monkeypat
     try:
         sent, _, _ = await run_entry(
             monkeypatch, entry, calls_in_order(
-                ("run_tools_parallel", {"tool_calls": [{"name": "view_note", "args": {"note_id": note.id}}]}),
+                ("run_tools_parallel", {"tool_calls": [dict(zip(("name", "args"), note_view(note.id)))]}),
                 (edit_tool, edit_arguments),
             ),
             extra_models={"child": child_model()}, settings={"notes.enable": True},
@@ -3637,6 +3758,221 @@ async def test_a_childs_note_reads_through_parallel_tools_stay_its_own(monkeypat
     codes = [edit.get("code") or edit.get("status") for edit in edits]
     assert parent_reads == {}
     assert "success" in codes and set(codes) <= {"success", "page_conflict"}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("withheld_by", [
+    "valve", "model", pytest.param("valve_in_a_note_chat", marks=needs_builtin_note_gate),
+])
+async def test_children_read_but_never_edit_a_note_attached_as_knowledge_without_the_notes_tools(
+    monkeypatch, entry, withheld_by,
+):
+    import uuid
+    from open_webui.models.chats import ChatForm, Chats
+    from open_webui.models.notes import NoteForm, Notes
+
+    async with saved_user():
+        note = await Notes.insert_new_note("loop-user", NoteForm(title="Plan", data={"content": {"md": "attached text"}}))
+        edit_tool, edit_arguments = note_edit(note.id)
+        parent_reads, chat = {}, None
+        try:
+            if withheld_by == "valve_in_a_note_chat":
+                chat = await Chats.insert_new_chat(
+                    f"note-chat-{uuid.uuid4()}", "loop-user", ChatForm(chat={"history": {"messages": {}}}),
+                    internal_meta={"internal": True, "type": "note"},
+                )
+            sent, _, _ = await run_entry(
+                monkeypatch, entry, calls_in_order(
+                    (*note_view(note.id), "read"),
+                    ("run_tools_parallel", {"tool_calls": [{"name": edit_tool, "args": edit_arguments}]}),
+                    (edit_tool, edit_arguments),
+                ),
+                extra_models={"child": child_model(
+                    knowledge=[{"type": "note", "id": note.id, "name": "Plan"}],
+                    **({"builtinTools": {"notes": False}} if withheld_by == "model" else {}),
+                )},
+                settings={"notes.enable": True},
+                valves={"ENABLE_NOTES_TOOLS": withheld_by == "model", "ENABLE_KNOWLEDGE_TOOLS": True},
+                bound_tools=parallel_tools_for, request_state={"note_page_revisions": parent_reads},
+                parent_metadata={**ENTRY_METADATA, "chat_id": chat.id} if chat else None,
+            )
+            stored = (await Notes.get_note_by_id(note.id)).data["content"]["md"]
+        finally:
+            await Notes.delete_note_by_id(note.id)
+            if chat:
+                await Chats.delete_chat_by_id(chat.id)
+
+    children = [body for body in sent if body["model"] == "child"]
+    replies = [
+        {message["tool_call_id"]: message["content"] for message in body["messages"] if message["role"] == "tool"}
+        for body in children
+    ]
+    assert any("read" in reply for reply in replies)
+    assert all("attached text" in reply["read"] for reply in replies if "read" in reply)
+    assert stored == "attached text" and parent_reads == {}
+    parallel = parallel_results(children)
+    if NOTE_READER == "manage_note":
+        specs = [tool["function"] for body in children for tool in body["raw_tools"] if tool["function"]["name"] == "manage_note"]
+        assert specs and all(spec["parameters"]["properties"]["method"]["enum"] == ["view"] for spec in specs)
+        assert parallel and all("read_only" in str(result) for result in parallel)
+        edits = [json.loads(reply[edit_tool]) for reply in replies if edit_tool in reply]
+        assert edits and all(edit["code"] == "read_only" for edit in edits)
+    else:
+        assert parallel and all(f"'{edit_tool}' not found" in result for result in parallel)
+
+
+@pytest.mark.skipif(
+    not hasattr(importlib.import_module("open_webui.models.notes"), "NotePageConflict"),
+    reason="Core before 0.12.5 records no note reads on the request",
+)
+@pytest.mark.parametrize("withheld_by", ["valve", "model"])
+async def test_only_the_sibling_that_reads_a_note_attached_as_knowledge_records_the_read(monkeypatch, withheld_by):
+    from open_webui.models.notes import NoteForm, Notes
+    from open_webui.utils.tools import get_async_tool_function_and_apply_extra_params
+
+    async def read_notes(__request__=None):
+        return json.dumps(sorted({key[1] for key in __request__.state.note_page_revisions}))
+
+    async def bound_tools(extra_params):
+        return {"read_notes": {
+            "tool_id": "probe", "type": "tool",
+            "callable": await get_async_tool_function_and_apply_extra_params(read_notes, extra_params),
+            "spec": {"name": "read_notes", "parameters": {"type": "object", "properties": {}}},
+        }}
+
+    def task(body):
+        return next(message["content"] for message in body["messages"] if message["role"] == "user").split()[0]
+
+    def respond(body):
+        reads = [(*note_view(note.id), "read")] if task(body) == "Read" else []
+        return calls_in_order(*reads, ("read_notes", {}, "probe"))(body)
+
+    async with saved_user():
+        note = await Notes.insert_new_note("loop-user", NoteForm(title="Plan", data={"content": {"md": "attached text"}}))
+        parent_reads = {}
+        try:
+            sent, _, _ = await run_entry(
+                monkeypatch, "parallel_sub_agents", respond, bound_tools=bound_tools,
+                extra_models={"child": child_model(
+                    knowledge=[{"type": "note", "id": note.id, "name": "Plan"}],
+                    **({"builtinTools": {"notes": False}} if withheld_by == "model" else {}),
+                )},
+                settings={"notes.enable": True},
+                valves={"ENABLE_NOTES_TOOLS": withheld_by == "model", "ENABLE_KNOWLEDGE_TOOLS": True},
+                request_state={"note_page_revisions": parent_reads},
+                entry_kwargs={"tasks": [{"description": name, "prompt": name} for name in ("Read", "Skip")]},
+            )
+        finally:
+            await Notes.delete_note_by_id(note.id)
+
+    probes = {
+        task(body): json.loads(message["content"]) for body in sent for message in body["messages"]
+        if message["role"] == "tool" and message["tool_call_id"] == "probe"
+    }
+    assert probes == {"Read": [note.id], "Skip": []} and parent_reads == {}
+
+
+def saving_code_automations(route, automations):
+    saves = [
+        {"method": "create", "automation": {"name": name, "action": {
+            "type": "code", "code": f"await call_tool({path!r}, {arguments!r})\nreturn None",
+        }}}
+        for name, path, arguments in automations
+    ]
+    program = {"code": "\n".join(
+        f"print(json.dumps(await call_tool('manage_automation', {json.dumps(save)})))" for save in saves
+    )}
+    if route in ("direct", "tool_search"):
+        return [("manage_automation", save, f"save-{index}") for index, save in enumerate(saves)]
+    if route == "program":
+        return [("run_program", program)]
+    calls = (
+        [{"name": "run_program", "args": program}] if route == "parallel_program"
+        else [{"name": "manage_automation", "args": save} for save in saves]
+    )
+    return [("run_tools_parallel", {"tool_calls": calls})]
+
+
+async def parallel_and_loop_tools(extra_params):
+    return {**loop_tools(), **await parallel_tools_for(extra_params)}
+
+
+def routed(form_data):
+    form_data["model"] = "routed"
+    return form_data
+
+
+@pytest.mark.skipif(
+    not hasattr(builtin, "manage_automation") or NOTE_READER != "manage_note",
+    reason="Core before 0.14.1 saves no code actions or reads attached notes with its own view_note",
+)
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("notes_valve, model_notes, route", [
+    *[
+        (False, True, route)
+        for route in ("direct", "program", "approved_program", "tool_search", "parallel", "parallel_program")
+    ],
+    *[(*notes, route) for notes in ((False, False), (True, False), (True, True)) for route in ("direct", "parallel")],
+])
+async def test_children_save_manage_note_in_automations_only_with_the_notes_valve_on(
+    monkeypatch, entry, notes_valve, model_notes, route,
+):
+    from open_webui.models.automations import AutomationRuns, Automations
+    from open_webui.models.notes import NoteForm, Notes
+
+    async with saved_user():
+        note = await Notes.insert_new_note("loop-user", NoteForm(title="Plan", data={"content": {"md": "attached text"}}))
+        existing = {automation.id for automation in await Automations.get_active_by_user("loop-user")}
+        try:
+            sent, _, _ = await run_entry(
+                monkeypatch, entry, calls_in_order(*saving_code_automations(route.removeprefix("approved_"), [
+                    ("Read the plan", "builtin.manage_note", {"method": "view", "note_id": note.id}),
+                    ("Tell the time", "builtin.get_current_timestamp", {}),
+                ])),
+                extra_models={
+                    "child": child_model(
+                        knowledge=[{"type": "note", "id": note.id, "name": "Plan"}],
+                        builtinTools={"notes": model_notes},
+                    ),
+                    "routed": {**child_model(builtinTools={"notes": True}), "id": "routed"},
+                },
+                settings={
+                    "notes.enable": True, "automations.enable": True, "automations.code_timeout": 30,
+                    "chat.programmatic_tool_calling.enable": True, "chat.programmatic_tool_calling.timeout": 30,
+                    **(TOOL_SEARCH_SETTINGS if route == "tool_search" else {}),
+                },
+                valves={
+                    "ENABLE_NOTES_TOOLS": notes_valve, "ENABLE_KNOWLEDGE_TOOLS": True,
+                    "ENABLE_AUTOMATION_TOOLS": True, "ENABLE_PROGRAM_TOOLS": True, "ENABLE_TIME_TOOLS": True,
+                },
+                bound_tools=parallel_and_loop_tools, request_filter=routed,
+                user_valves={"APPROVE_AGENT_TOOL_CALLS_ONCE": route == "approved_program"},
+            )
+        finally:
+            created = [
+                automation for automation in await Automations.get_active_by_user("loop-user")
+                if automation.id not in existing
+            ]
+            for automation in created:
+                await AutomationRuns.delete_by_automation(automation.id)
+                await Automations.delete(automation.id)
+            await Notes.delete_note_by_id(note.id)
+
+    offered = [body for body in sent if "manage_automation" in body["tools"]]
+    assert offered and all(("search_tools" in body["tools"]) == (route == "tool_search") for body in offered)
+    methods = {
+        tuple(tool["function"]["parameters"]["properties"]["method"]["enum"])
+        for body in offered for tool in body["raw_tools"] if tool.get("function", {}).get("name") == "manage_note"
+    }
+    assert methods == {("view", "create", "update") if notes_valve and model_notes else ("view",)}
+    paths = [
+        [f"{tool['namespace']}.{tool['name']}" for tool in automation.data["action"]["tools"]] for automation in created
+    ]
+    assert ["builtin.get_current_timestamp"] in paths
+    assert {automation.data["action"]["model_id"] for automation in created} == {"routed"}
+    replies = [message["content"] for body in sent for message in body["messages"] if message["role"] == "tool"]
+    assert (["builtin.manage_note"] in paths) == notes_valve
+    assert any("builtin.manage_note" in reply and "in this chat" in reply for reply in replies) != notes_valve
 
 
 @needs_display_file
@@ -3739,7 +4075,18 @@ async def test_file_events_pass_through_on_core_before_0_12(monkeypatch):
     assert [event for event in events if "files" in event["type"]] == [{"type": "files", "data": {"files": [attached]}}]
 
 
-needs_create_tool = pytest.mark.skipif(not hasattr(builtin, "create_tool"), reason="Core before 0.13.0 has no create_tool")
+TOOL_CREATION_TOOLS = {name for name in ("create_tool", "manage_tool") if hasattr(builtin, name)}
+needs_tool_creation_tool = pytest.mark.skipif(not TOOL_CREATION_TOOLS, reason="Core before 0.13.0 cannot save tools")
+
+
+def tool_creation_call(tool_id):
+    """A call of Core's tool-creation builtin that saves and runs no code: viewing *tool_id*, or before
+    manage_tool, a create_tool Core rejects for its id."""
+    if hasattr(builtin, "manage_tool"):
+        return "manage_tool", {"method": "view", "id": tool_id}
+    return "create_tool", {"id": "not an id", "name": "Draft", "description": "Draft.", "content": "class Tools:\n    pass\n"}
+
+
 needs_sub_agent_models = pytest.mark.skipif(
     "model_id" not in getattr(getattr(builtin, "delegate_task", None), "__annotations__", {}),
     reason="Core before 0.13.0 delegates only to the current model",
@@ -3763,7 +4110,7 @@ def capture_sub_agent_chats(monkeypatch):
     return created
 
 
-@needs_create_tool
+@needs_tool_creation_tool
 @pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_tool_creation_needs_its_own_valve(monkeypatch, entry, enabled):
@@ -3772,7 +4119,65 @@ async def test_tool_creation_needs_its_own_valve(monkeypatch, entry, enabled):
     )
 
     assert sent
-    assert any("create_tool" in body["tools"] for body in sent) is enabled
+    assert set().union(*(body["tools"] for body in sent)) & TOOL_CREATION_TOOLS == (TOOL_CREATION_TOOLS if enabled else set())
+    if enabled and "manage_tool" in TOOL_CREATION_TOOLS:
+        methods = list(typing.get_args(inspect.signature(builtin.manage_tool).parameters["method"].annotation))
+        specs = [tool["function"] for body in sent for tool in body["raw_tools"] if tool["function"]["name"] == "manage_tool"]
+        assert specs and all(spec["parameters"]["properties"]["method"]["enum"] == methods for spec in specs)
+
+
+@needs_tool_creation_tool
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("permission", [False, True])
+async def test_the_tool_creation_valve_never_offers_what_core_withholds_from_the_user(monkeypatch, entry, permission):
+    from open_webui import env
+
+    monkeypatch.setattr(env, "BYPASS_MODEL_ACCESS_CONTROL", True)
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, answer, role="user", valves={"ENABLE_TOOL_CREATION_TOOLS": True},
+        settings={"user.permissions": {"workspace": {"tools": permission}}},
+    )
+
+    assert sent
+    assert set().union(*(body["tools"] for body in sent)) & TOOL_CREATION_TOOLS == (TOOL_CREATION_TOOLS if permission else set())
+
+
+@needs_tool_creation_tool
+async def test_a_tool_creation_valve_saved_on_lets_a_child_use_cores_tool_editor(monkeypatch):
+    from open_webui.models.tools import ToolForm, ToolMeta, Tools
+    from open_webui.utils.plugin import get_tools_cache, load_tool_module_by_id
+    from open_webui.utils.tools import get_tool_specs, get_tools
+
+    source, editable = Path(sub_agent.__file__).read_text(), "class Tools:\n    pass\n"
+    plugin_id, editable_id, request = "saved_tool_creation_sub_agent", "saved_editable_tool", make_request()
+    name, arguments = tool_creation_call(editable_id)
+    async with saved_user() as user:
+        loaded = (await load_tool_module_by_id(plugin_id, content=source))[0]
+        await Tools.insert_new_tool(
+            user.id, ToolForm(id=plugin_id, name="Sub Agent", content=source, meta=ToolMeta(description="Sub Agent")),
+            get_tool_specs(loaded),
+        )
+        await Tools.insert_new_tool(
+            user.id, ToolForm(id=editable_id, name="Editable", content=editable, meta=ToolMeta(description="Editable.")), [],
+        )
+        try:
+            await Tools.update_tool_valves_by_id(plugin_id, {"ENABLE_TOOL_CREATION_TOOLS": True})
+            assert await get_tools(request, [plugin_id], user, {"__user__": user.model_dump()})
+            instance = get_tools_cache(request)[plugin_id]
+            assert instance.valves.ENABLE_TOOL_CREATION_TOOLS is True
+            sent, _, _ = await run_entry(
+                monkeypatch, "sub_agent", calls_in_order((name, arguments, "edit")), instance=instance,
+            )
+        finally:
+            for tool_id in (plugin_id, editable_id):
+                await Tools.delete_tool_by_id(tool_id)
+
+    replies = [message["content"] for body in sent for message in body["messages"] if message.get("tool_call_id") == "edit"]
+    assert replies
+    if name == "manage_tool":
+        assert all(json.loads(reply)["tool"]["content"] == editable for reply in replies)
+    else:
+        assert all("alphanumeric" in reply for reply in replies)
 
 
 @pytest.mark.parametrize("valve, tool, settings", [
@@ -3998,23 +4403,29 @@ async def core_chat_tools(
     chat's tools.
     """
     from open_webui.utils import chat as core_chat
+    from open_webui.utils import middleware
     from open_webui.utils.middleware import process_chat_payload
 
     attached = {"parallel": PARALLEL_TOOLS_SOURCE, **(workspace or {})}
     await save_workspace_tools(monkeypatch, user, {**attached, **(unattached or {})}, valves)
     monkeypatch.setattr(core_chat, "generate_openai_chat_completion", AsyncMock(return_value={}))
     tool_ids = [*attached, *tool_ids]
-    metadata = {
-        "model": model, "model_id": model["id"], "chat_id": "", "message_id": "reply", "session_id": "browser",
-        "user_id": user.id, "tool_ids": tool_ids, "files": None, "features": {},
-        "params": {"function_calling": "native"}, "tool_servers": [], **metadata,
-    }
     sent_to = sent_to or model
+    metadata = {
+        "model": model, "model_id": (sent_to if CORE_GIVES_EACH_REPLY_ITS_MODEL_ID else model)["id"], "chat_id": "",
+        "message_id": "reply", "session_id": "browser", "user_id": user.id, "tool_ids": tool_ids, "files": None,
+        "features": {}, "params": {"function_calling": "native"}, "tool_servers": [], **metadata,
+    }
     form_data = {
         "model": sent_to["id"], "messages": [{"role": "user", "content": "Go"}], "tool_ids": tool_ids,
         "metadata": metadata, **(form or {}),
     }
     request.state.metadata = metadata
+    if hasattr(middleware, "route_chat_model"):
+        # Core 0.14.1+ picks a router model's target in main.process_chat, before preparing the payload.
+        if sent_to.get("owned_by") == "router":
+            sent_to = await middleware.route_chat_model(request, form_data, user, metadata, sent_to)
+        metadata["model"] = sent_to
     form_data, metadata = (await process_chat_payload(request, form_data, user, metadata, sent_to))[:2]
     await core_chat.generate_chat_completion(request, form_data, user)
     return metadata
@@ -4040,18 +4451,35 @@ TASK_MODEL_EXTERNAL = (
 
 
 @needs_sub_agent_models
-async def test_parallel_tools_delegate_to_the_chat_models_sub_agent_models(monkeypatch):
-    keep_core_config(monkeypatch, {"subagents.enable": True, TASK_MODEL_EXTERNAL: "task"})
-    created = capture_sub_agent_chats(monkeypatch)
+@pytest.mark.parametrize("chat", ["single_model", pytest.param("router", marks=needs_routing_before_the_payload), "second_of_two_models"])
+async def test_parallel_tools_delegate_to_the_chat_models_sub_agent_models(monkeypatch, chat):
+    from open_webui.utils import middleware
+
     chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {"subagents": {"model_ids": ["worker"]}}}}
+    first_model = {"id": "first", "owned_by": "openai", "info": {"meta": {"subagents": {"model_ids": ["helper"]}}}}
     task_model = {"id": "task", "owned_by": "openai", "info": {"meta": {}}}
-    request = parallel_request(chat_model, task_model, WORKER)
-    metadata = await core_chat_tools(monkeypatch, request, make_user("admin"), chat_model, chat_id="chat-1")
+    helper_model = {"id": "helper", "owned_by": "openai", "info": {"meta": {}}}
+    router, router_config = router_model("router", "chat")
+    keep_core_config(monkeypatch, {
+        "subagents.enable": True, TASK_MODEL_EXTERNAL: "task",
+        **({"router.models": [router_config]} if chat == "router" else {}),
+    })
+    created = capture_sub_agent_chats(monkeypatch)
+    request = parallel_request(chat_model, first_model, task_model, WORKER, helper_model, router)
+    metadata = await core_chat_tools(
+        monkeypatch, request, make_user("admin"), {"single_model": chat_model, "router": router}.get(chat, first_model),
+        sent_to=chat_model if chat == "second_of_two_models" else None, chat_id="chat-1",
+    )
     assert parallel_tools_model(metadata) == "task"
 
-    await call_parallel(metadata, ("delegate_task", {"task": "Check", "model_id": "worker"}))
+    await call_parallel(
+        metadata,
+        ("delegate_task", {"task": "Check", "model_id": "worker"}),
+        ("delegate_task", {"task": "Check", "model_id": "helper"}),
+    )
 
-    assert created == [["worker"]]
+    reply_model_decides = chat != "second_of_two_models" or hasattr(middleware, "route_chat_model")
+    assert created == [["worker"] if reply_model_decides else ["helper"]]
 
 
 CURRENT_MODEL_CALLS = {
@@ -4637,6 +5065,95 @@ async def test_council_returns_an_error_instead_of_a_decision_when_every_member_
     assert not any("Council Complete" in status["description"] for status in statuses)
 
 
+PROVIDER_ERRORS = {
+    "finish_reason": ({"finish_reason": "error", "error": {"message": "provider broke"}}, {}, "API error: provider broke"),
+    "default_text": ({"finish_reason": "error"}, {}, "API error: Provider returned an error"),
+    "top_level": ({}, {"error": {"detail": "provider broke"}}, "API error: provider broke"),
+}
+
+
+def provider_error(kind):
+    """A 200 completion whose provider reported *kind* of error alongside a lookup call and partial text."""
+    choice_fields, top_fields, _ = PROVIDER_ERRORS[kind]
+    response = tool_call("lookup", {"query": "key"})
+    response["choices"][0]["message"]["content"] = "PARTIAL"
+    response["choices"][0].update(choice_fields)
+    return {**response, **top_fields}
+
+
+def recorded_lookups(executed):
+    def tools():
+        loaded = loop_tools()
+
+        async def lookup(query=""):
+            executed.append(query)
+            return "found"
+
+        loaded["lookup"]["callable"] = lookup
+        return loaded
+
+    return tools
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("kind", sorted(PROVIDER_ERRORS))
+async def test_a_provider_error_stops_a_child_before_its_calls_or_text_are_used(monkeypatch, entry, kind):
+    cause = PROVIDER_ERRORS[kind][2]
+    executed, results, statuses = [], [], []
+
+    def respond(body):
+        return provider_error(kind) if "lookup" in body["tools"] else answer(body)
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, respond, regular_tools=recorded_lookups(executed), results=results,
+        event_emitter=collect_statuses(statuses), skill_context="",
+    )
+
+    assert sent and executed == []
+    assert not any(message["role"] == "tool" for body in sent for message in body["messages"])
+    assert cause in results[0] + json.dumps(statuses) and "PARTIAL" not in results[0]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("kind", sorted(PROVIDER_ERRORS))
+async def test_a_provider_error_on_the_final_request_is_reported_instead_of_its_partial_answer(monkeypatch, entry, kind):
+    cause = PROVIDER_ERRORS[kind][2]
+    executed, results, statuses = [], [], []
+
+    def respond(body):
+        if called(body, "lookup"):
+            return provider_error(kind)
+        if "lookup" in body["tools"]:
+            return tool_call("lookup", {"query": "key"})
+        return answer(body)
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, respond, regular_tools=recorded_lookups(executed), results=results,
+        event_emitter=collect_statuses(statuses), skill_context="", valves={"MAX_ITERATIONS": 1},
+    )
+
+    assert executed and set(executed) == {"key"}
+    assert any(called(body, "lookup") for body in sent)
+    assert cause in results[0] + json.dumps(statuses) and "PARTIAL" not in results[0]
+
+
+@pytest.mark.parametrize("entry", SUB_AGENT_ENTRIES)
+@pytest.mark.parametrize("kind", sorted(PROVIDER_ERRORS))
+async def test_a_provider_error_on_the_compaction_summary_fails_the_sub_agent_with_it(monkeypatch, entry, kind):
+    cause = PROVIDER_ERRORS[kind][2]
+    lookups, results = lookup_rounds_then_answer(4), []
+
+    def respond(body):
+        return provider_error(kind) if body["metadata"].get("task") == "sub_agent_summary" else lookups(body)
+
+    sent, _, _ = await run_entry(
+        monkeypatch, entry, respond, regular_tools=big_lookup_tools, valves=COMPACTION_VALVES, results=results,
+    )
+
+    assert any(body["metadata"].get("task") == "sub_agent_summary" for body in sent)
+    assert f"Sub-agent compaction summary failed: {cause}" in results[0] and "PARTIAL" not in results[0]
+
+
 @pytest.mark.parametrize("drafts", [0, 1])
 async def test_llm_review_reports_failure_only_when_no_agent_submits_an_initial_draft(monkeypatch, drafts):
     results, statuses = [], []
@@ -4962,14 +5479,18 @@ async def test_a_tether_model_never_stands_in_for_a_shared_model_the_user_may_no
     assert {request["path"] for request in device.requests} == {"/models"}
 
 
-@needs_create_tool
+@needs_tool_creation_tool
 async def test_parallel_tools_run_cores_tool_creation_without_a_valve_of_their_own(monkeypatch):
     chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
     metadata = await core_chat_tools(monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model)
+    draft = {"id": "not an id", "name": "Draft", "description": "Draft.", "content": "class Tools:\n    pass\n"}
 
-    [result] = await call_parallel(metadata, ("create_tool", {
-        "id": "not an id", "name": "Draft", "description": "Draft.", "content": "class Tools:\n    pass\n",
-    }))
+    if hasattr(builtin, "create_tool"):
+        [result] = await call_parallel(metadata, ("create_tool", draft))
+    else:
+        [result] = await call_parallel(metadata, ("manage_tool", {
+            "method": "create", "id": draft.pop("id"), "tool": draft,
+        }))
 
     assert "alphanumeric" in result["error"]
 
@@ -5018,10 +5539,10 @@ async def test_parallel_tools_run_the_chats_tool_where_a_withheld_terminal_tool_
         keep_core_config(monkeypatch, {"router.models": [router_config]})
     first = {"arena": arena, "router": router}[chat]
     picked = {"id": "picked", "owned_by": "openai", "info": {"meta": {"capabilities": {"terminal": False}}}}
-    async with terminal_server(term=None) as server:
+    async with saved_user() as user, terminal_server(term=None) as server:
         keep_core_config(monkeypatch, {CONNECTIONS_SETTING: machine_connections(server, "term")})
         metadata = await core_chat_tools(
-            monkeypatch, parallel_request(first, picked), make_user("admin"), first,
+            monkeypatch, parallel_request(first, picked), user, first,
             workspace={"workspace": workspace_tool("run_command", "workspace:")},
             **{ID_KEY: "term"}, form={ID_KEY: "term"},
         )
@@ -5053,10 +5574,10 @@ async def test_parallel_tools_keep_the_names_core_gave_colliding_tools(monkeypat
 )
 async def test_parallel_tools_exclude_a_machines_tools_saved_under_either_id_prefix(monkeypatch, saved, excluded):
     chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
-    async with terminal_server(term=None) as server:
+    async with saved_user() as user, terminal_server(term=None) as server:
         keep_core_config(monkeypatch, {CONNECTIONS_SETTING: machine_connections(server, "term")})
         metadata = await core_chat_tools(
-            monkeypatch, parallel_request(chat_model), make_user("admin"), chat_model,
+            monkeypatch, parallel_request(chat_model), user, chat_model,
             valves={"EXCLUDED_TOOL_IDS": saved}, **{ID_KEY: "term"}, form={ID_KEY: "term"},
         )
         assert metadata["tools"]["run_command"]["tool_id"] == f"{ID_PREFIX}term"
@@ -5150,17 +5671,20 @@ def parallel_results(sent):
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
-async def test_parallel_tools_in_a_child_keep_the_tools_its_valves_turned_off(monkeypatch, entry):
+@pytest.mark.parametrize("valve", ["ENABLE_NOTES_TOOLS", pytest.param("ENABLE_TOOL_CREATION_TOOLS", marks=needs_tool_creation_tool)])
+@pytest.mark.parametrize("on", [False, True])
+async def test_parallel_tools_in_a_child_keep_the_tools_its_valves_turned_off(monkeypatch, entry, valve, on):
+    name, arguments = note_view("unread") if valve == "ENABLE_NOTES_TOOLS" else tool_creation_call("missing")
     sent, _, _ = await run_entry(
         monkeypatch, entry, calls_in_order(
-            ("run_tools_parallel", {"tool_calls": [{"name": "view_note", "args": {"note_id": "unread"}}]}),
+            ("run_tools_parallel", {"tool_calls": [{"name": name, "args": arguments}]}),
         ),
         extra_models={"child": child_model()}, settings={"notes.enable": True},
-        valves={"ENABLE_NOTES_TOOLS": False}, bound_tools=parallel_tools_for,
+        valves={valve: on}, bound_tools=parallel_tools_for,
     )
 
     results = parallel_results(sent)
-    assert results and all("'view_note' not found" in result for result in results)
+    assert results and all((f"'{name}' not found" in result) is not on for result in results)
 
 
 @pytest.mark.parametrize("submission", ["submit_draft", "submit_review"])

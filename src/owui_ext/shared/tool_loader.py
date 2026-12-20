@@ -17,7 +17,7 @@ priority order:
 4. **Direct tools** from ``metadata.tool_servers`` (OpenAPI servers).
 5. **Builtin tools** from ``get_builtin_tools()``, filtered by the
    plugin's per-category Valves (``ENABLE_*_TOOLS``) plus overlap handling
-   for ``view_note``, ``view_file``, and ``display_file``.
+   for the note reader, ``view_file``, and ``display_file``.
 
 Each merge step warns on duplicate names (debug-only) and surfaces
 load failures to the user via ``shared.notifications.emit_notification``.
@@ -43,7 +43,13 @@ from owui_ext.shared.builtin_tools import BUILTIN_TOOL_CATEGORIES, NESTED_EXCLUD
 from owui_ext.shared.mcp_tools import cleanup_mcp_clients, resolve_mcp_tools
 from owui_ext.shared.model_features import bound_knowledge_types, model_knowledge_tools_enabled
 from owui_ext.shared.notifications import emit_notification
-from owui_ext.shared.tool_execution import core_version, is_terminal_tool, normalize_terminal_tools_result
+from owui_ext.shared.tool_execution import (
+    MANAGE_NOTE,
+    NOTE_READER,
+    core_version,
+    is_terminal_tool,
+    normalize_terminal_tools_result,
+)
 from owui_ext.shared.tool_servers import (
     build_direct_tools_dict,
     extract_direct_tool_server_prompts,
@@ -361,6 +367,7 @@ async def build_tools_dict(
             ]
 
         extra_params["__nested_builtin_tools_enabled__"] = False
+        extra_params["__note_chat_without_tool_search__"] = False
         try:
             features = metadata.get("features", {})
 
@@ -391,7 +398,7 @@ async def build_tools_dict(
             version = core_version()
             is_note_chat = False
             chat_id = metadata.get("chat_id")
-            if chat_id and (supports_note_chat or version == (0, 11)):
+            if chat_id and (supports_note_chat or version[:2] == (0, 11)):
                 from open_webui.models.chats import Chats
                 from open_webui.utils.chat_id import is_saved_chat_id
 
@@ -405,6 +412,9 @@ async def build_tools_dict(
             if supports_note_chat:
                 builtin_kwargs["is_note_chat"] = is_note_chat
 
+            builtin_capability = (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get(
+                "builtin_tools", True
+            )
             use_builtin_tools = is_note_chat or (
                 (
                     metadata.get("params", {}).get("function_calling") == "native"
@@ -412,9 +422,12 @@ async def build_tools_dict(
                     else bool(metadata.get("session_id"))
                     and metadata.get("params", {}).get("function_calling") != "legacy"
                 )
-                and (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get("builtin_tools", True)
+                and builtin_capability
             )
             extra_params["__nested_builtin_tools_enabled__"] = use_builtin_tools
+            extra_params["__note_chat_without_tool_search__"] = (
+                is_note_chat and not builtin_capability and version >= (0, 14, 1)
+            )
             all_builtin_tools = (
                 await maybe_await(get_builtin_tools(**builtin_kwargs)) if use_builtin_tools else {}
             )
@@ -435,7 +448,7 @@ async def build_tools_dict(
             file_tools_enabled = bool(getattr(valves, "ENABLE_FILE_TOOLS", True))
             notes_tools_enabled = bool(getattr(valves, "ENABLE_NOTES_TOOLS", True))
             knowledge_types = bound_knowledge_types(all_builtin_tools)
-            keep_view_note_for_knowledge = (
+            keep_note_reader_for_knowledge = (
                 (not notes_tools_enabled)
                 and knowledge_tools_enabled
                 and model_knowledge_tools_enabled(model)
@@ -474,11 +487,23 @@ async def build_tools_dict(
                 if tool_dict.get("tool_id") in NESTED_EXCLUDED_BUILTIN_IDS:
                     continue
                 if name in disabled_builtin_tools and not (
-                    (name == "view_note" and keep_view_note_for_knowledge)
+                    (name == "view_note" and keep_note_reader_for_knowledge)
+                    or (
+                        name == MANAGE_NOTE
+                        and keep_note_reader_for_knowledge
+                        and "view_note" not in all_builtin_tools
+                    )
                     or (name == "view_file" and keep_view_file)
                     or (name == "display_file" and keep_display_file)
                 ):
                     continue
+                if name == MANAGE_NOTE and (
+                    name in disabled_builtin_tools or "search_notes" not in all_builtin_tools
+                ):
+                    tool_dict = {
+                        **{key: value for key, value in tool_dict.items() if key != "callable"},
+                        NOTE_READER: "valve" if name in disabled_builtin_tools else "core",
+                    }
                 if name not in tools_dict:
                     tools_dict[name] = tool_dict
                     builtin_count += 1

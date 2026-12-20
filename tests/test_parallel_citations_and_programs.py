@@ -83,7 +83,7 @@ async def test_parallel_hands_the_model_cores_paragraph_markers_with_their_sourc
 
 @pytest.mark.parametrize("text", ["2024 was a leap year.\n\nSo was 2020.", "[1] not JSON", "{not JSON either"])
 async def test_parallel_returns_an_uncited_text_result_unchanged(text):
-    async def fetch():
+    async def fetch(url: str):
         return text
 
     model = {**CHAT_MODEL, "info": {"meta": {"capabilities": {"citations": False}}}}
@@ -91,7 +91,10 @@ async def test_parallel_returns_an_uncited_text_result_unchanged(text):
         [parallel_tools.ToolCallItem(name="fetch_url", args={"url": "https://example.com"})],
         __request__=h.parallel_request(model), __user__=h.make_user("admin").model_dump(),
         __metadata__={"model": model, "model_id": "chat", "tools": {
-            "fetch_url": {"type": "builtin", "tool_id": "builtin:fetch_url", "spec": {"name": "fetch_url"}, "callable": fetch},
+            "fetch_url": {
+                "type": "builtin", "tool_id": "builtin:fetch_url", "callable": fetch,
+                "spec": {"name": "fetch_url", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}},
+            },
         }},
     ))["results"]
 
@@ -291,8 +294,8 @@ if hasattr(builtin, "run_program"):
             }
 
         code = (
-            f"await call_tool('view_note', {{'note_id': {json.dumps(note.id)}}})\n"
-            "print(json.dumps(await call_tool('probe', {})))"
+            "await call_tool({!r}, {})\n".format(*h.note_view(note.id))
+            + "print(json.dumps(await call_tool('probe', {})))"
         )
         try:
             sent, _, _ = await h.run_entry(

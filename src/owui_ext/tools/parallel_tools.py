@@ -1,7 +1,7 @@
 """
 title: Parallel Tools
 author: skyzi000
-version: 0.2.18
+version: 0.2.19
 license: MIT
 required_open_webui_version: 0.11.0
 description: Execute multiple independent tool calls in parallel for faster results.
@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 
 from owui_ext.shared.tool_execution import (
     CITATION_TOOLS,
+    MANAGE_AUTOMATION_TOOL_ID,
     RUN_PROGRAM_TOOL_ID,
     attach_displayed_upload,
     cite_tool_result,
@@ -180,10 +181,6 @@ def expand_call_tool_batches(calls: list[dict], tools_dict: dict) -> list[dict]:
     return expanded
 
 
-# Core 0.14.0 reads the tool IDs, types and MCP clients of a code action's tools from ``__metadata__["tools"]``.
-MANAGE_AUTOMATION_TOOL_ID = "builtin:manage_automation"
-
-
 def call_bindings(extra_params: dict, tool: dict, tool_name: str) -> dict:
     """What a call through Parallel Tools passes on its own.
 
@@ -264,7 +261,9 @@ async def execute_single_tool(
             return {"tool_name": tool_name, "result": error}
 
     try:
-        filtered_args = filter_tool_arguments(tool, tool_args)
+        filtered_args, error = filter_tool_arguments(tool_name, tool, tool_args)
+        if error:
+            return {"tool_name": tool_name, "result": error}
         direct_tool = bool(tool.get("direct", False))
         tool_result_files: list[dict] = []
         tool_result_embeds: list[Any] = []

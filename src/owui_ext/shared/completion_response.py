@@ -72,12 +72,32 @@ def _extract_json_response_error(response: JSONResponse) -> str:
     return f"API error: {_truncate_preview(str(error_data))}"
 
 
+def _provider_error(response: dict) -> Optional[str]:
+    choices = response.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    error = response.get("error")
+    if (
+        error is None
+        and isinstance(choice, dict)
+        and choice.get("finish_reason") == "error"
+    ):
+        error = choice.get("error") or "Provider returned an error"
+    if error is None:
+        return None
+    if isinstance(error, dict):
+        error = error.get("detail") or error.get("message") or error
+    return f"API error: {_truncate_preview(str(error))}"
+
+
 def format_chat_completion_error(response: Any) -> Optional[str]:
     """Classify a ``generate_chat_completion`` response.
 
     Returns:
-        ``None`` when ``response`` is a ``dict`` (success path); the
-        caller should proceed to read ``response['choices']``.
+        ``None`` when ``response`` is a ``dict`` without a provider
+        error (success path); the caller should proceed to read
+        ``response['choices']``. A ``dict`` with a non-null top-level
+        ``error`` or a first choice that finished with ``error`` is a
+        failure.
 
         ``str`` describing the upstream failure for any other shape.
         ``JSONResponse`` bodies are unwrapped to surface the provider's
@@ -88,7 +108,7 @@ def format_chat_completion_error(response: Any) -> Optional[str]:
         can show the real cause to the parent loop.
     """
     if isinstance(response, dict):
-        return None
+        return _provider_error(response)
     if isinstance(response, JSONResponse):
         return _extract_json_response_error(response)
     if isinstance(response, Response):

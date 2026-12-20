@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from core_features import (
-    CONNECTIONS_SETTING, ID_KEY, needs_direct_connections, needs_tether_device, needs_tether_without_device_sockets,
-    patch_core_machines,
+    CONNECTIONS_SETTING, CORE_STOPS_AT_AN_OFFLINE_TETHER, ID_KEY, needs_direct_connections, needs_nested_call_tool,
+    needs_tether_device, needs_tether_without_device_sockets, patch_core_machines, saved_user,
 )
 from terminal_server import open_terminal
 from tether_device import tether_device
@@ -283,6 +283,141 @@ async def test_a_call_tool_batch_runs_each_tool_and_answers_with_cores_combined_
         }
 
 
+@needs_tether_device
+async def test_a_tether_gone_offline_fails_the_rest_of_a_call_tool_batch_without_running_it(monkeypatch):
+    from open_webui.utils import tether
+    from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT
+
+    commands, executed = [], []
+    batch = {"calls": [{"tool_name": "run_command", "params": json.dumps({"command": "pwd"})}, h.LOOKUP_CALL]}
+
+    def respond(body):
+        if "call_tool" in body["tools"] and not h.called(body, "call_tool"):
+            tether.hub.connections.pop(device.connection.presence["connection"], None)
+            return h.tool_call("call_tool", batch)
+        return h.answer(body)
+
+    async with saved_user(), tether_device("loop-user", {"open_terminal": open_terminal("device", commands)}) as device:
+        sent, _, _ = await h.run_entry(
+            monkeypatch, "sub_agent", respond, regular_tools=recording_tools(executed),
+            settings={**h.TOOL_SEARCH_SETTINGS, CONNECTIONS_SETTING: []},
+            parent_metadata={**h.ENTRY_METADATA, ID_KEY: f"tether:{device.connection_id}"},
+            valves={"ENABLE_TERMINAL_TOOLS": True},
+        )
+
+    followups = [body for body in sent if h.called(body, "call_tool")]
+    assert followups and commands == []
+    for body in followups:
+        first, second = json.loads(next(m["content"] for m in body["messages"] if m["role"] == "tool"))["results"]
+        assert first["tool_name"] == "run_command" and first["status"] == "failed"
+        assert "Tether is offline" in first["output"][0]["text"]
+        if CORE_STOPS_AT_AN_OFFLINE_TETHER:
+            assert second == {"tool_name": "lookup", "status": "failed", "output": [
+                {"type": "input_text", "text": "Error: 503: Tether is offline."},
+            ]}
+        else:
+            assert second == {"tool_name": "lookup", "status": "completed", "output": [{"type": "input_text", "text": "found"}]}
+        assert (FINAL_ANSWER_PROMPT in str(body["messages"])) is CORE_STOPS_AT_AN_OFFLINE_TETHER
+    assert executed == ([] if CORE_STOPS_AT_AN_OFFLINE_TETHER else ["key"])
+
+
+@needs_tether_device
+@pytest.mark.skipif(not CORE_STOPS_AT_AN_OFFLINE_TETHER, reason="Core before 0.14.1 does not stop at an offline Tether")
+@pytest.mark.parametrize("entry", h.ENTRIES)
+async def test_a_tether_gone_offline_fails_each_call_of_a_later_call_tool_batch_in_order_without_running_it(
+    monkeypatch, entry,
+):
+    from open_webui.utils import tether
+    from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT
+
+    commands, executed = [], []
+    offline = "Error: 503: Tether is offline."
+    later = [
+        *[(h.LOOKUP_CALL, offline)] * 3,
+        *([
+            ({"tool_name": "submit_draft", "params": json.dumps({"draft": "Blocked draft"})}, offline),
+            ({"tool_name": "submit_draft", "params": "[]"}, "Error: Tool arguments must be a JSON object."),
+        ] if entry == "llm_review" else []),
+        ({"tool_name": "missing", "params": "{}"}, 'Error: Tool "missing" is not available. Search for an available tool.'),
+        ({"tool_name": "ping", "params": "{}"}, offline),
+    ]
+    machine = {"tool_name": "run_command", "params": json.dumps({"command": "pwd"})}
+    batch = {"calls": [call for call, _ in later]}
+
+    def respond(body):
+        if "submit_review" in body["tools"] or "call_tool" not in body["tools"] or h.called(body, "call_tool"):
+            return h.answer(body)
+        tether.hub.connections.pop(device.connection.presence["connection"], None)
+        return {"choices": [{"message": {"content": "", "tool_calls": [
+            {"id": "machine", "type": "function", "function": {"name": "call_tool", "arguments": json.dumps(machine)}},
+            {"id": "later", "type": "function", "function": {"name": "call_tool", "arguments": json.dumps(batch)}},
+        ]}}]}
+
+    async with saved_user(), tether_device("loop-user", {"open_terminal": open_terminal("device", commands)}) as device:
+        sent, _, _ = await h.run_entry(
+            monkeypatch, entry, respond, regular_tools=recording_tools(executed),
+            settings={**h.TOOL_SEARCH_SETTINGS, CONNECTIONS_SETTING: []},
+            parent_metadata={**h.ENTRY_METADATA, ID_KEY: f"tether:{device.connection_id}"},
+            valves={"ENABLE_TERMINAL_TOOLS": True},
+        )
+
+    followups = [body for body in sent if h.called(body, "call_tool") and "submit_review" not in body["tools"]]
+    assert followups and commands == [] and executed == []
+    for body in followups:
+        results = {m["tool_call_id"]: m["content"] for m in body["messages"] if m["role"] == "tool"}
+        assert set(results) == {"machine", "later"} and "Tether is offline" in results["machine"]
+        assert json.loads(results["later"]) == {"results": [
+            {"tool_name": call["tool_name"], "status": "failed", "output": [{"type": "input_text", "text": text}]}
+            for call, text in later
+        ]}
+        assert FINAL_ANSWER_PROMPT in str(body["messages"]) or "Tool use has stopped for this response." in str(
+            body["messages"]
+        )
+    if entry == "llm_review":
+        reviews = [message_text(body) for body in sent if "submit_review" in body["tools"]]
+        assert reviews and not any("Blocked draft" in review for review in reviews)
+
+
+@needs_tether_device
+@pytest.mark.parametrize("shape", ["direct", "same_batch", "later_batch"])
+async def test_a_draft_an_offline_tether_refused_can_be_submitted_unchanged_when_tool_use_stops(monkeypatch, shape):
+    from open_webui.utils import tether
+
+    commands = []
+    draft = {"draft": "Blocked draft"}
+    machine = {"tool_name": "run_command", "params": json.dumps({"command": "pwd"})}
+    submit = {"tool_name": "submit_draft", "params": json.dumps(draft)}
+    calls = {
+        "direct": [("run_command", {"command": "pwd"}), ("submit_draft", draft), ("submit_draft", draft)],
+        "same_batch": [("call_tool", {"calls": [machine, submit, submit]})],
+        "later_batch": [("call_tool", machine), ("call_tool", {"calls": [submit, submit]})],
+    }[shape]
+
+    def respond(body):
+        if body["tools"] == {"submit_draft"}:
+            return h.tool_call("submit_draft", draft)
+        if "submit_review" in body["tools"] or calls[0][0] not in body["tools"] or h.called(body, calls[0][0]):
+            return h.answer(body)
+        tether.hub.connections.pop(device.connection.presence["connection"], None)
+        return {"choices": [{"message": {"content": "", "tool_calls": [
+            {"id": f"call{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+            for i, (name, arguments) in enumerate(calls)
+        ]}}]}
+
+    async with saved_user(), tether_device("loop-user", {"open_terminal": open_terminal("device", commands)}) as device:
+        sent, _, _ = await h.run_entry(
+            monkeypatch, "llm_review", respond, regular_tools=h.loop_tools,
+            settings={**(h.TOOL_SEARCH_SETTINGS if shape != "direct" else {}), CONNECTIONS_SETTING: []},
+            parent_metadata={**h.ENTRY_METADATA, ID_KEY: f"tether:{device.connection_id}"},
+            valves={"ENABLE_TERMINAL_TOOLS": True},
+        )
+
+    assert commands == []
+    assert any(body["tools"] == {"submit_draft"} for body in sent) is CORE_STOPS_AT_AN_OFFLINE_TETHER
+    reviews = [message_text(body) for body in sent if "submit_review" in body["tools"]]
+    assert reviews and all("DRAFT:\nBlocked draft\n" in review for review in reviews)
+
+
 @pytest.mark.parametrize("entry", h.ENTRIES)
 async def test_tool_search_by_embeddings_gets_the_request_and_user(monkeypatch, entry):
     from open_webui.utils import tool_search
@@ -308,7 +443,7 @@ async def test_tool_search_by_embeddings_gets_the_request_and_user(monkeypatch, 
 async def test_a_personal_tether_terminal_reaches_the_children(monkeypatch, entry):
     commands = []
     terminal = open_terminal("device", commands, "Instructions from the device")
-    async with tether_device("loop-user", {"open_terminal": terminal}) as device:
+    async with saved_user(), tether_device("loop-user", {"open_terminal": terminal}) as device:
         sent, _, _ = await h.run_entry(
             monkeypatch, entry, h.calling(("run_command", {"command": "pwd"})), settings={CONNECTIONS_SETTING: []},
             parent_metadata={**h.ENTRY_METADATA, ID_KEY: f"tether:{device.connection_id}"},
@@ -318,6 +453,68 @@ async def test_a_personal_tether_terminal_reaches_the_children(monkeypatch, entr
     assert any("run_command" in body["tools"] for body in sent)
     assert any("Instructions from the device" in str(body["messages"]) for body in sent)
     assert commands and set(commands) == {("device", "loop-user", "pwd")}
+
+
+@needs_tether_device
+@pytest.mark.parametrize("entry", h.ENTRIES)
+@pytest.mark.parametrize("offline", [False, True])
+async def test_a_tether_gone_offline_stops_a_childs_tool_use_and_an_ordinary_terminal_error_does_not(
+    monkeypatch, entry, offline,
+):
+    from aiohttp import web
+    from open_webui.utils import tether
+    from open_webui.utils.tool_calling import FINAL_ANSWER_PROMPT
+
+    commands = []
+    terminal = open_terminal("device", commands)
+
+    @web.middleware
+    async def fail_the_failing_command(request, handler):
+        response = await handler(request)
+        if request.path == "/execute" and (await request.json())["command"] == "fail":
+            raise web.HTTPInternalServerError(text="command failed")
+        return response
+
+    terminal.middlewares.append(fail_the_failing_command)
+
+    def respond(body):
+        if "run_command" not in body["tools"] or any(message["role"] == "tool" for message in body["messages"]):
+            return h.answer(body)
+        if offline:
+            tether.hub.connections.pop(device.connection.presence["connection"], None)
+        return {"choices": [{"message": {"content": "", "tool_calls": [
+            {"id": call_id, "type": "function",
+             "function": {"name": "run_command", "arguments": json.dumps({"command": command})}}
+            for call_id, command in (("first", "fail"), ("second", "pwd"))
+        ]}}]}
+
+    async with saved_user(), tether_device("loop-user", {"open_terminal": terminal}) as device:
+        sent, _, _ = await h.run_entry(
+            monkeypatch, entry, respond, settings={CONNECTIONS_SETTING: []},
+            parent_metadata={**h.ENTRY_METADATA, ID_KEY: f"tether:{device.connection_id}"},
+            valves={"ENABLE_TERMINAL_TOOLS": True},
+        )
+
+    after = [body for body in sent if any(message["role"] == "tool" for message in body["messages"])]
+    rounds = [
+        {message["tool_call_id"]: message["content"] for message in body["messages"] if message["role"] == "tool"}
+        for body in after
+    ]
+    assert rounds and all(set(results) == {"first", "second"} for results in rounds)
+    finalizing = [FINAL_ANSWER_PROMPT in str(body["messages"]) or "run_command" not in body["tools"] for body in after]
+    if offline:
+        assert commands == []
+        assert all("Tether is offline" in results["first"] for results in rounds)
+        if CORE_STOPS_AT_AN_OFFLINE_TETHER:
+            assert all(results["second"] == "Error: 503: Tether is offline." for results in rounds)
+            assert all(finalizing)
+        else:
+            assert all(results["second"] == results["first"] for results in rounds)
+            assert not any(finalizing)
+    else:
+        assert sorted(command for _, _, command in commands) == sorted(["fail", "pwd"] * len(rounds))
+        assert all("command failed" in results["first"] and "device:pwd" in results["second"] for results in rounds)
+        assert not any(finalizing)
 
 
 @needs_tether_without_device_sockets
@@ -378,7 +575,7 @@ async def test_direct_tools_of_children_leave_out_the_arguments_core_added_for_i
 
 
 @pytest.mark.parametrize("entry", h.ENTRIES)
-@pytest.mark.parametrize("kind, reader", [("note", "view_note"), ("collection", "view_file")])
+@pytest.mark.parametrize("kind, reader", [("note", h.NOTE_READER), ("collection", "view_file")])
 async def test_children_keep_the_reader_for_knowledge_attached_to_a_chat_core_does_not_preload(
     monkeypatch, entry, kind, reader,
 ):
@@ -486,6 +683,57 @@ async def test_ask_mode_asks_before_each_call_the_children_make(monkeypatch, ent
     assert asked and all(call["name"] == "lookup" and call["arguments"] == {"query": "key"} for call in asked)
     assert executed == (["key"] * len(asked) if approve else [])
     assert (NOT_APPROVED in tool_results(sent)) is not approve
+
+
+def unknown_argument_error(spec):
+    return (
+        "Error: get_current_timestamp does not take bogus. "
+        f"Its arguments are: {', '.join(spec['parameters'].get('properties', {})) or 'none'}."
+    )
+
+
+@pytest.mark.parametrize("entry", h.ENTRIES)
+@pytest.mark.parametrize("arguments", [{}, {"bogus": 1, "__context": 1}])
+async def test_children_fail_a_builtin_call_with_an_unknown_argument_before_asking_or_running_it(
+    monkeypatch, entry, arguments,
+):
+    asked, event_call = browser(True)
+
+    sent, _, _ = await h.run_entry(
+        monkeypatch, entry, h.calling(("get_current_timestamp", arguments)), extra_models={"child": h.child_model()},
+        settings=APPROVAL_SETTINGS, parent_metadata=approval_metadata("ask"), event_call=event_call,
+        valves={"ENABLE_TIME_TOOLS": True},
+    )
+
+    results = tool_results(sent)
+    assert results
+    if arguments:
+        offered = [
+            tool["function"] for body in sent for tool in body["raw_tools"]
+            if tool.get("function", {}).get("name") == "get_current_timestamp"
+        ]
+        assert offered and all(spec == offered[0] for spec in offered)
+        assert asked == [] and set(results) == {unknown_argument_error(offered[0])}
+    else:
+        assert asked and all(call["name"] == "get_current_timestamp" for call in asked)
+        assert all("current_timestamp" in json.loads(result) for result in results)
+
+
+async def test_parallel_tools_fail_a_builtin_call_with_an_unknown_argument_and_run_the_others(monkeypatch):
+    model = {"id": "chat", "owned_by": "openai", "info": {"meta": {}}}
+    metadata = await h.core_chat_tools(
+        monkeypatch, h.parallel_request(model), h.make_user("admin"), model,
+        workspace={"record": h.workspace_tool("lookup", "ran:")},
+    )
+
+    failed, timestamp, looked_up = await h.call_parallel(
+        metadata, ("get_current_timestamp", {"bogus": 1, "__context": 1}), ("get_current_timestamp", {}),
+        ("lookup", {"command": "key", "bogus": 1}),
+    )
+
+    assert failed == unknown_argument_error(metadata["tools"]["get_current_timestamp"]["spec"])
+    assert "current_timestamp" in json.dumps(timestamp)
+    assert looked_up == "ran:key"
 
 
 @pytest.mark.parametrize("entry", h.ENTRIES)
@@ -1002,10 +1250,20 @@ async def test_child_tool_arguments_are_normalized_like_core(monkeypatch, kind):
     assert calls == ['{"query": "false"}' if as_written else '{"query": false}'] * len(executed)
 
 
+def wrapped_in_call_tool(call):
+    return {"tool_name": "call_tool", "params": json.dumps(call)}
+
+
+def message_text(body):
+    return "\n".join(message["content"] for message in body["messages"] if isinstance(message["content"], str))
+
+
 @pytest.mark.parametrize("batched", [False, True])
-async def test_a_review_agent_submits_through_call_tool_and_nothing_after_it_runs(monkeypatch, batched):
+@pytest.mark.parametrize("wrapped", [False, pytest.param(True, marks=needs_nested_call_tool)])
+async def test_a_review_agent_submits_through_call_tool_and_nothing_after_it_runs(monkeypatch, batched, wrapped):
     executed = []
     submission = {"tool_name": "submit_draft", "params": json.dumps({"draft": "Dispatched draft"})}
+    submission = wrapped_in_call_tool(submission) if wrapped else submission
     call = {"calls": [submission, h.LOOKUP_CALL]} if batched else submission
 
     sent, _, _ = await h.run_entry(
@@ -1015,11 +1273,159 @@ async def test_a_review_agent_submits_through_call_tool_and_nothing_after_it_run
 
     assert not executed
     assert not any(h.called(body, "call_tool") for body in sent if "submit_review" not in body["tools"])
-    reviews = [
-        "\n".join(message["content"] for message in body["messages"] if isinstance(message["content"], str))
-        for body in sent if "submit_review" in body["tools"]
-    ]
+    reviews = [message_text(body) for body in sent if "submit_review" in body["tools"]]
     assert reviews and all("DRAFT:\nDispatched draft\n" in review for review in reviews)
+    assert not any("A complete draft" in review for review in reviews)
+
+
+@needs_nested_call_tool
+@h.needs_core_skill_tools
+async def test_a_reviewer_submits_through_a_call_tool_wrapped_in_another_and_nothing_after_it_runs(monkeypatch):
+    from open_webui.models.skills import SkillForm, Skills
+
+    submission = wrapped_in_call_tool({"tool_name": "submit_review", "params": json.dumps({"key_feedback": "Sent once"})})
+    view_skill = {"tool_name": "view_skill", "params": json.dumps({"id": "writer"})}
+
+    def respond(body):
+        if "submit_review" in body["tools"] and "call_tool" in body["tools"] and not h.called(body, "call_tool"):
+            return h.tool_call("call_tool", {"calls": [submission, view_skill]})
+        return h.answer(body)
+
+    await Skills.insert_new_skill("loop-user", SkillForm(id="writer", name="Writer", content="Write well."))
+    try:
+        sent, _, _ = await h.run_entry(
+            monkeypatch, "llm_review", respond,
+            settings={**h.TOOL_SEARCH_SETTINGS, "chat.tool_search.defer_builtin_tools": True},
+            skill_context=h.SKILL_MANIFEST.replace("<id>skill</id>", "<id>writer</id>"),
+        )
+    finally:
+        await Skills.delete_skill_by_id("writer")
+
+    reviews = [body for body in sent if "submit_review" in body["tools"]]
+    assert reviews and all("call_tool" in body["tools"] for body in reviews)
+    assert "Write well." not in str([body["messages"] for body in reviews])
+    assert not any(h.called(body, "call_tool") for body in reviews)
+    assert any("submit_draft" in body["tools"] and "Sent once" in message_text(body) for body in sent)
+    assert not any("Review feedback" in message_text(body) for body in sent)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+async def test_a_review_agents_call_tool_naming_its_submission_with_unreadable_params_ends_the_turn_only_in_a_batch(
+    monkeypatch, batched,
+):
+    executed = []
+    submission = {"tool_name": "submit_draft", "params": "[]"}
+    call = {"calls": [submission, h.LOOKUP_CALL]} if batched else submission
+
+    sent, _, _ = await h.run_entry(
+        monkeypatch, "llm_review", h.calling(("call_tool", call)), regular_tools=recording_tools(executed),
+        settings=h.TOOL_SEARCH_SETTINGS,
+    )
+
+    assert not executed
+    followups = [body for body in sent if h.called(body, "call_tool") and "submit_review" not in body["tools"]]
+    reviews = [message_text(body) for body in sent if "submit_review" in body["tools"]]
+    if batched:
+        assert not followups
+        assert reviews and all("DRAFT:\nAgent did not submit via submit_draft." in review for review in reviews)
+    else:
+        assert followups and all(
+            [m["content"] for m in body["messages"] if m["role"] == "tool"][0] == "Error: Tool arguments must be a JSON object."
+            for body in followups
+        )
+        assert reviews and all("DRAFT:\nA complete draft\n" in review for review in reviews)
+
+
+@pytest.mark.parametrize("params", [json.dumps({"draft": "Cut-off draft"}), "[]"], ids=["readable", "unreadable"])
+async def test_a_review_agents_submission_batched_in_a_reply_cut_off_before_its_end_does_not_end_its_turn(
+    monkeypatch, params,
+):
+    from open_webui.utils.tool_calling import INCOMPLETE_CALL_ERROR
+
+    executed = []
+    batch = {"calls": [{"tool_name": "submit_draft", "params": params}, h.LOOKUP_CALL]}
+
+    def respond(body):
+        if "submit_review" not in body["tools"] and "call_tool" in body["tools"] and not h.called(body, "call_tool"):
+            response = h.tool_call("call_tool", batch)
+            response["choices"][0]["finish_reason"] = "length"
+            return response
+        return h.answer(body)
+
+    sent, _, _ = await h.run_entry(
+        monkeypatch, "llm_review", respond, regular_tools=recording_tools(executed), settings=h.TOOL_SEARCH_SETTINGS,
+    )
+
+    assert not executed
+    stopped = [body for body in sent if INCOMPLETE_CALL_ERROR in tool_results([body])]
+    assert stopped and all("submit_review" not in body["tools"] for body in stopped)
+    reviews = [message_text(body) for body in sent if "submit_review" in body["tools"]]
+    assert reviews and not any("Cut-off draft" in review for review in reviews)
+
+
+@pytest.mark.parametrize("final_cut_off", [False, True], ids=["complete_resubmission", "cut_off_resubmission"])
+async def test_a_review_agent_resubmits_in_full_after_its_submissions_were_cut_off(monkeypatch, final_cut_off):
+    from open_webui.utils.tool_calling import INCOMPLETE_CALL_ERROR
+
+    draft = {"draft": "Cut-off draft"}
+
+    def respond(body):
+        if "submit_review" in body["tools"]:
+            return h.answer(body)
+        response = {"choices": [{"message": {"content": "", "tool_calls": [
+            {"id": f"submit{i}", "type": "function", "function": {"name": "submit_draft", "arguments": json.dumps(draft)}}
+            for i in range(1 if body["tools"] == {"submit_draft"} else 2)
+        ]}}]}
+        if body["tools"] != {"submit_draft"} or final_cut_off:
+            response["choices"][0]["finish_reason"] = "length"
+        return response
+
+    sent, _, _ = await h.run_entry(monkeypatch, "llm_review", respond, regular_tools=h.loop_tools)
+
+    finals = [body for body in sent if body["tools"] == {"submit_draft"}]
+    assert finals and all(INCOMPLETE_CALL_ERROR in tool_results([body]) for body in finals)
+    reviews = [message_text(body) for body in sent if "submit_review" in body["tools"]]
+    assert reviews and all(("DRAFT:\nCut-off draft\n" in review) is not final_cut_off for review in reviews)
+
+
+@needs_nested_call_tool
+@pytest.mark.parametrize("member, first", [
+    ("wrapped_unreadable_submission", wrapped_in_call_tool({"tool_name": "submit_draft", "params": "[]"})),
+    ("wrapped_unavailable_submission", wrapped_in_call_tool(
+        {"tool_name": "submit_review", "params": json.dumps({"key_feedback": "Not a writer's tool"})},
+    )),
+    ("wrapped_other_tool", wrapped_in_call_tool(h.LOOKUP_CALL)),
+])
+async def test_a_review_agents_call_tool_member_that_reaches_no_submission_lets_the_batch_and_turn_go_on(
+    monkeypatch, member, first,
+):
+    executed = []
+    batch = {"calls": [first, h.LOOKUP_CALL]}
+
+    sent, _, _ = await h.run_entry(
+        monkeypatch, "llm_review", h.calling(("call_tool", batch)), regular_tools=recording_tools(executed),
+        settings=h.TOOL_SEARCH_SETTINGS,
+    )
+
+    found = {"tool_name": "lookup", "status": "completed", "output": [{"type": "input_text", "text": "found"}]}
+    first_result = {
+        "wrapped_unreadable_submission": "Error: Tool arguments must be a JSON object.",
+        "wrapped_unavailable_submission": 'Error: Tool "submit_review" is not available. Search for an available tool.',
+        "wrapped_other_tool": "found",
+    }[member]
+    followups = [body for body in sent if h.called(body, "call_tool") and "submit_review" not in body["tools"]]
+    assert followups
+    for body in followups:
+        calls = [call["function"] for message in body["messages"] for call in message.get("tool_calls") or []]
+        assert calls[0] == {"name": "call_tool", "arguments": json.dumps(batch)}
+        assert json.loads(next(m["content"] for m in body["messages"] if m["role"] == "tool")) == {"results": [
+            {"tool_name": first["tool_name"], "status": "completed" if first_result == "found" else "failed",
+             "output": [{"type": "input_text", "text": first_result}]},
+            found,
+        ]}
+    assert executed == ["key"] * len(followups) * (2 if member == "wrapped_other_tool" else 1)
+    reviews = [message_text(body) for body in sent if "submit_review" in body["tools"]]
+    assert reviews and all("DRAFT:\nA complete draft\n" in review for review in reviews)
 
 
 @pytest.mark.parametrize("entry", h.ENTRIES)

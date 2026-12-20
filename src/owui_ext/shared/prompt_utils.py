@@ -2,7 +2,7 @@
 
 import copy
 import inspect
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 
 def merge_prompt_sections(*sections: Optional[str]) -> str:
@@ -80,11 +80,21 @@ def _append_tool_server_prompts(form_data: dict, extra_params: dict) -> dict:
     return form_data
 
 
-async def model_custom_tools(filter_pipeline: dict) -> list:
+async def saved_model_info(request: Any, model_id: str) -> Any:
+    """The saved model Core reads for *model_id*; Core 0.14.2+ skips a preset hidden by a base model with its id."""
+    try:
+        from open_webui.utils.access_control import get_model_info
+    except ImportError:
+        from open_webui.models.models import Models
+
+        return await Models.get_model_by_id(model_id)
+    return await get_model_info(request, model_id)
+
+
+async def model_custom_tools(request: Any, filter_pipeline: dict) -> list:
     """Return the model's custom ``tools`` param, which Core 0.12.3+ sends after the loaded tools."""
     try:
         from open_webui.models.config import Config
-        from open_webui.models.models import Models
         from open_webui.utils.misc import merge_model_params
         from open_webui.utils.payload import apply_params_to_form_data
     except ImportError:
@@ -93,7 +103,7 @@ async def model_custom_tools(filter_pipeline: dict) -> list:
     model_info = (
         None
         if model.get("direct")
-        else await Models.get_model_by_id(filter_pipeline["model_id"])
+        else await saved_model_info(request, filter_pipeline["model_id"])
     )
     params = merge_model_params(
         copy.deepcopy(await Config.get("models.default_params", {}) or {}),
@@ -126,6 +136,8 @@ async def apply_agent_tool_search(
     manifest, and the names to leave out of the request's ``tools``. The search
     state lives in ``extra_params["__metadata__"]``, which must belong to this agent.
     """
+    if extra_params.get("__note_chat_without_tool_search__"):
+        return tools_dict, extra_params, set()
     try:
         from open_webui.utils.tool_search import SEARCH_TOOL_NAME, apply_tool_search
     except ImportError:

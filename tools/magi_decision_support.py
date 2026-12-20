@@ -1,7 +1,7 @@
 """
 title: MAGI decision support
 author: https://github.com/skyzi000
-version: 0.2.31
+version: 0.2.32
 license: MIT
 required_open_webui_version: 0.7.0
 
@@ -319,7 +319,7 @@ def _copy_request_state(request: Request, **values: Any) -> Request:
 # --- inlined from src/owui_ext/shared/prompt_utils.py (owui_ext.shared.prompt_utils) ---
 import copy
 import inspect
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 def merge_prompt_sections(*sections: Optional[str]) -> str:
     """Join non-empty prompt sections with blank lines."""
     merged_sections = []
@@ -395,11 +395,21 @@ def _append_tool_server_prompts(form_data: dict, extra_params: dict) -> dict:
     return form_data
 
 
-async def model_custom_tools(filter_pipeline: dict) -> list:
+async def saved_model_info(request: Any, model_id: str) -> Any:
+    """The saved model Core reads for *model_id*; Core 0.14.2+ skips a preset hidden by a base model with its id."""
+    try:
+        from open_webui.utils.access_control import get_model_info
+    except ImportError:
+        from open_webui.models.models import Models
+
+        return await Models.get_model_by_id(model_id)
+    return await get_model_info(request, model_id)
+
+
+async def model_custom_tools(request: Any, filter_pipeline: dict) -> list:
     """Return the model's custom ``tools`` param, which Core 0.12.3+ sends after the loaded tools."""
     try:
         from open_webui.models.config import Config
-        from open_webui.models.models import Models
         from open_webui.utils.misc import merge_model_params
         from open_webui.utils.payload import apply_params_to_form_data
     except ImportError:
@@ -408,7 +418,7 @@ async def model_custom_tools(filter_pipeline: dict) -> list:
     model_info = (
         None
         if model.get("direct")
-        else await Models.get_model_by_id(filter_pipeline["model_id"])
+        else await saved_model_info(request, filter_pipeline["model_id"])
     )
     params = merge_model_params(
         copy.deepcopy(await Config.get("models.default_params", {}) or {}),
@@ -441,6 +451,8 @@ async def apply_agent_tool_search(
     manifest, and the names to leave out of the request's ``tools``. The search
     state lives in ``extra_params["__metadata__"]``, which must belong to this agent.
     """
+    if extra_params.get("__note_chat_without_tool_search__"):
+        return tools_dict, extra_params, set()
     try:
         from open_webui.utils.tool_search import SEARCH_TOOL_NAME, apply_tool_search
     except ImportError:
@@ -899,12 +911,15 @@ class ToolCallState:
 
     ``own_tools`` are the loop's own tools, which need no approval.
     ``review_approval`` is False when approving the agent tool's call also approved its agents' calls.
+    ``round_error`` fails every call of a response before any is staged; ``execution_error`` fails the
+    calls of a response that come after the one that hit it.
     """
 
     own_tools: frozenset = frozenset()
     review_approval: bool = True
     history: list = field(default_factory=list)
     round_error: Optional[str] = None
+    execution_error: Optional[str] = None
     stop_reason: Optional[str] = None
 
 
@@ -944,6 +959,7 @@ def take_tool_calls(choice: dict, form_data: dict, state: ToolCallState) -> tupl
         return content, tool_calls
     incomplete = choice.get("finish_reason") in _INCOMPLETE_FINISH_REASONS
     state.round_error = calling.INCOMPLETE_CALL_ERROR if incomplete and tool_calls else None
+    state.execution_error = None
     if tool_calls:
         if incomplete or not _well_formed_calls(tool_calls):
             return content, tool_calls
@@ -1115,7 +1131,7 @@ def attach_displayed_upload(tool_result: Any, files: list) -> Any:
 def core_version() -> tuple[int, ...]:
     from open_webui.env import VERSION
 
-    return tuple(int(part) for part in re.findall(r"\d+", VERSION)[:2])
+    return tuple(int(part) for part in re.findall(r"\d+", VERSION)[:3])
 
 
 def _saved_reply(metadata: Optional[dict]) -> bool:
@@ -1525,12 +1541,21 @@ async def cite_tool_result(
     return result
 
 
-def filter_tool_arguments(tool: dict, arguments: dict) -> dict:
-    """Keep the *arguments* *tool*'s spec lists, as Core does; MCP servers validate their own."""
+def filter_tool_arguments(name: str, tool: dict, arguments: dict) -> tuple[dict, Optional[str]]:
+    """Keep the *arguments* *tool*'s spec lists, as Core does; MCP servers validate their own.
+
+    A builtin given an argument it does not take fails with Core's error instead of running without it.
+    """
     if tool.get("type") == "mcp":
-        return arguments
-    allowed = tool.get("spec", {}).get("parameters", {}).get("properties", {}).keys()
-    return {k: v for k, v in arguments.items() if k in allowed}
+        return arguments, None
+    allowed = tool.get("spec", {}).get("parameters", {}).get("properties", {})
+    unknown = [key for key in arguments if key not in allowed and not key.startswith("__")]
+    if unknown and tool.get("type") == "builtin":
+        return arguments, (
+            f"Error: {name} does not take {', '.join(unknown)}. "
+            f"Its arguments are: {', '.join(allowed) or 'none'}."
+        )
+    return {k: v for k, v in arguments.items() if k in allowed}, None
 
 
 def resolve_call_tool(tool_call: dict, tools_dict: dict) -> tuple[dict, Optional[str]]:
@@ -1541,16 +1566,6 @@ def resolve_call_tool(tool_call: dict, tools_dict: dict) -> tuple[dict, Optional
         return tool_call, None
     resolved = dict(tool_call)
     return resolved, resolve_tool_call(resolved, tools_dict)
-
-
-def call_targets(tool_call: dict, tools_dict: dict) -> list[str]:
-    """Return the names of the tools *tool_call* runs: each one a ``call_tool`` batch names, else its one tool."""
-    members = _call_tool_batch(tool_call, tools_dict) if isinstance(tool_call.get("function"), dict) else None
-    if members is None:
-        names = [resolve_call_tool(tool_call, tools_dict)[0].get("function", {}).get("name", "")]
-    else:
-        names = [member["provider_batch"]["tool_name"] for member in members if "provider_batch" in member]
-    return [name for name in names if isinstance(name, str)]
 
 
 def _call_tool_batch(tool_call: dict, tools: dict) -> Optional[list]:
@@ -1662,6 +1677,16 @@ def _record_call(state: ToolCallState, item: dict) -> Optional[str]:
     return blocked
 
 
+def tether_unavailable_error(tool_type: str, result: Any) -> Optional[str]:
+    """Core's error for a machine call whose Tether relay was unreachable, which stops the loop's tool use."""
+    if tool_type not in ("terminal", "external") or not isinstance(result, tuple) or len(result) != 2:
+        return None
+    body, headers = result
+    if headers is None and isinstance(body, dict) and body.get("code") == "tether_unavailable":
+        return f"Error: {body['error']}"
+    return None
+
+
 def _record_failed_call(state: ToolCallState, function: dict) -> None:
     """Record a call that failed before it ran."""
     _record_call(
@@ -1670,6 +1695,10 @@ def _record_failed_call(state: ToolCallState, function: dict) -> None:
 
 
 RUN_PROGRAM_TOOL_ID = "builtin:run_program"
+# Core 0.14.0 reads the tool IDs, types and MCP clients of a code action's tools from ``__metadata__["tools"]``.
+MANAGE_AUTOMATION_TOOL_ID = "builtin:manage_automation"
+MANAGE_NOTE = "manage_note"
+NOTE_READER = "note_reader"
 
 
 async def tool_bound_to(tool: dict, bindings: dict) -> dict:
@@ -1689,10 +1718,12 @@ async def tool_bound_to(tool: dict, bindings: dict) -> dict:
     return tool
 
 
-async def delegated_program_bound_to(tool: dict, bindings: dict) -> dict:
-    """Core's run_program *tool*, bound like ``tool_bound_to`` and running the calls inside its programs without asking.
+async def builtin_bound_to(tool: dict, bindings: dict) -> dict:
+    """Core's run_program or manage_automation *tool*, bound like ``tool_bound_to``, changing each call's metadata.
 
-    The wrapper is registered as the function Core rebinds, so every later binding keeps it.
+    run_program runs the calls inside its programs without asking. manage_automation cannot use the notes Valve's
+    knowledge reader in a new code action, as Core builds a saved action's tools again from its model. The wrapper is
+    registered as the function Core rebinds, so every later binding keeps it.
     """
     from functools import wraps
 
@@ -1700,17 +1731,32 @@ async def delegated_program_bound_to(tool: dict, bindings: dict) -> dict:
 
     loaded = tool["callable"]
     raw = loaded.__function__
+    tool_id = tool["tool_id"]
 
     @wraps(raw)
-    async def delegated(*args, **kwargs):
-        metadata = kwargs["__metadata__"]
-        kwargs["__metadata__"] = {**metadata, "params": {**(metadata.get("params") or {}), "tool_approval_mode": "full"}}
+    async def adjusted(*args, **kwargs):
+        metadata = {**kwargs["__metadata__"]}
+        if tool_id == RUN_PROGRAM_TOOL_ID:
+            metadata["params"] = {**(metadata.get("params") or {}), "tool_approval_mode": "full"}
+        elif tool_id == MANAGE_AUTOMATION_TOOL_ID:
+            metadata["tools"] = {**metadata["tools"]}
+            metadata["tools"].pop(MANAGE_NOTE, None)
+        kwargs["__metadata__"] = metadata
         return await raw(*args, **kwargs)
 
     callable_ = await get_async_tool_function_and_apply_extra_params(
-        delegated, {**loaded.__extra_params__, **bindings}, get_builtin_function_introspection(raw)
+        adjusted, {**loaded.__extra_params__, **bindings}, get_builtin_function_introspection(raw)
     )
     return {**tool, "callable": callable_}
+
+
+async def core_note_reader(params: dict) -> dict:
+    """Core's manage_note on *params*, built without search_notes, so Core limits it to viewing."""
+    from open_webui.tools.builtin import manage_note
+    from open_webui.utils.tools import _build_builtin_tools
+
+    model = params.get("__model__") or {}
+    return (await _build_builtin_tools(params.get("__request__"), params, [manage_note], {}, model))[MANAGE_NOTE]
 
 
 async def tools_bound_to(tools: dict, params: dict, *, delegated: bool = False) -> dict:
@@ -1718,8 +1764,10 @@ async def tools_bound_to(tools: dict, params: dict, *, delegated: bool = False) 
 
     Calls inside a program keep these, as Core refreshes only messages and files for them. ``__user__`` stays as
     loaded, since Core binds each tool's own UserValves into it. When *delegated*, Core's run_program runs the calls
-    inside its programs without asking, as the agent's own calls run.
+    inside its programs without asking, as the agent's own calls run. A manage_note with ``NOTE_READER`` comes
+    without a callable and is built here, as Core cannot rebind its reader.
     """
+    note_reader = tools.get(MANAGE_NOTE, {}).get(NOTE_READER)
     bound = {}
     for name, tool in tools.items():
         bindings = {
@@ -1728,8 +1776,13 @@ async def tools_bound_to(tools: dict, params: dict, *, delegated: bool = False) 
             "__event_call__": params.get("__event_call__"),
             "__event_emitter__": mark_saved_image_files(params.get("__event_emitter__"), tool, name),
         }
-        if delegated and tool.get("tool_id") == RUN_PROGRAM_TOOL_ID:
-            bound[name] = await delegated_program_bound_to(tool, bindings)
+        tool_id = tool.get("tool_id")
+        if (delegated and tool_id == RUN_PROGRAM_TOOL_ID) or (
+            note_reader == "valve" and tool_id == MANAGE_AUTOMATION_TOOL_ID
+        ):
+            bound[name] = await builtin_bound_to(tool, bindings)
+        elif name == MANAGE_NOTE and note_reader:
+            bound[name] = await core_note_reader({**params, **bindings})
         else:
             bound[name] = await tool_bound_to(tool, bindings)
     return bound
@@ -1744,10 +1797,12 @@ async def execute_tool_call(
     state: ToolCallState,
     stop_after: frozenset = frozenset(),
 ) -> dict:
-    """Execute a model's tool call and return ``{tool_call_id, content}``.
+    """Execute a model's tool call and return ``{tool_call_id, content}``, marked ``stopped`` if it reached *stop_after*.
 
-    A ``call_tool`` batch runs each call it names, up to one of *stop_after*, and answers with Core's
-    combined ``{"results": [...]}``. The call itself is left as Core replays it to the model.
+    A call reaches a tool of *stop_after* by resolving to it, or as a batch member naming it that cannot be
+    dispatched, unless its response's tool use has stopped. A ``call_tool`` batch runs each call it names, up
+    to one that reaches *stop_after*, and answers with Core's combined ``{"results": [...]}``. The call itself
+    is left as Core replays it to the model.
     """
     if not isinstance(tool_call, dict):
         return {
@@ -1787,7 +1842,7 @@ async def _execute_model_call(
     members = _call_tool_batch(tool_call, tools_dict)
     if members is None:
         result = await _execute_single_call(
-            tool_call, tool_call_id, tools_dict, extra_params, event_emitter, state
+            tool_call, tool_call_id, tools_dict, extra_params, event_emitter, state, stop_after
         )
         result.pop("status", None)
         return result
@@ -1797,7 +1852,7 @@ async def _execute_model_call(
     entries, images = [], []
     for member in members:
         result = await _execute_single_call(
-            member, member["id"], tools_dict, extra_params, event_emitter, state
+            member, member["id"], tools_dict, extra_params, event_emitter, state, stop_after
         )
         entries.append(
             {
@@ -1807,13 +1862,13 @@ async def _execute_model_call(
             }
         )
         images.extend(result.get("images", []))
-        name = member["provider_batch"]["tool_name"]
-        if isinstance(name, str) and name in stop_after:
+        if result.get("stopped"):
             break
     return {
         "tool_call_id": tool_call_id,
         "content": json.dumps({"results": entries}, ensure_ascii=False, separators=(",", ":")),
         **({"images": images} if images else {}),
+        **({"stopped": True} if result.get("stopped") else {}),
     }
 
 
@@ -1824,11 +1879,29 @@ async def _execute_single_call(
     extra_params: dict,
     event_emitter: Optional[Callable],
     state: ToolCallState,
+    stop_after: frozenset,
 ) -> dict:
     tool_call, error = resolve_call_tool(tool_call, tools_dict)
     if error:
         _record_failed_call(state, tool_call["function"])
-        return {"tool_call_id": tool_call_id, "content": error, "status": "failed"}
+        result = {"tool_call_id": tool_call_id, "content": error, "status": "failed"}
+        target = tool_call.get("provider_batch", {}).get("tool_name")
+    else:
+        result = await _execute_resolved_call(tool_call, tool_call_id, tools_dict, extra_params, event_emitter, state)
+        target = tool_call["function"].get("name")
+    if isinstance(target, str) and target in stop_after and not state.execution_error:
+        result["stopped"] = True
+    return result
+
+
+async def _execute_resolved_call(
+    tool_call: dict,
+    tool_call_id: Any,
+    tools_dict: dict,
+    extra_params: dict,
+    event_emitter: Optional[Callable],
+    state: ToolCallState,
+) -> dict:
     func = tool_call["function"]
     tool_function_name = func.get("name", "")
     tool_args_raw = func.get("arguments", "{}")
@@ -1855,9 +1928,10 @@ async def _execute_single_call(
         blocked = _record_call(state, item)
         if "provider_function" not in tool_call:
             func["arguments"] = item["arguments"]
-        if error or blocked:
+        error = error or state.execution_error or blocked
+        if error:
             item["status"] = "failed"
-            return {"tool_call_id": tool_call_id, "content": error or blocked, "status": "failed"}
+            return {"tool_call_id": tool_call_id, "content": error, "status": "failed"}
         tool_function_params = json.loads(item["arguments"])
     else:
         tool_function_params = tool_args_raw
@@ -1902,7 +1976,11 @@ async def _execute_single_call(
             metadata["session_id"] = core_metadata.get("session_id")
 
         try:
-            tool_function_params = filter_tool_arguments(tool, tool_function_params)
+            tool_function_params, error = filter_tool_arguments(tool_function_name, tool, tool_function_params)
+            if error:
+                if item is not None:
+                    item["status"] = "failed"
+                return {"tool_call_id": tool_call_id, "content": error, "status": "failed"}
             if not await _call_allowed(
                 item, tool, tool_function_params, tool_call_id, extra_params, state
             ):
@@ -1935,6 +2013,11 @@ async def _execute_single_call(
                 tool_result = await tool_function(**tool_function_params)
 
             tool_type = tool.get("type", "")
+            unreachable = tether_unavailable_error(tool_type, tool_result)
+            if unreachable:
+                state.execution_error = unreachable
+                state.stop_reason = state.stop_reason or unreachable
+                tool_result = tool_result[0]
             tool_result = structure_terminal_file_tool_result(
                 tool_function_name,
                 tool_function_params,
@@ -2432,12 +2515,32 @@ def _extract_json_response_error(response: JSONResponse) -> str:
     return f"API error: {_truncate_preview(str(error_data))}"
 
 
+def _provider_error(response: dict) -> Optional[str]:
+    choices = response.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    error = response.get("error")
+    if (
+        error is None
+        and isinstance(choice, dict)
+        and choice.get("finish_reason") == "error"
+    ):
+        error = choice.get("error") or "Provider returned an error"
+    if error is None:
+        return None
+    if isinstance(error, dict):
+        error = error.get("detail") or error.get("message") or error
+    return f"API error: {_truncate_preview(str(error))}"
+
+
 def format_chat_completion_error(response: Any) -> Optional[str]:
     """Classify a ``generate_chat_completion`` response.
 
     Returns:
-        ``None`` when ``response`` is a ``dict`` (success path); the
-        caller should proceed to read ``response['choices']``.
+        ``None`` when ``response`` is a ``dict`` without a provider
+        error (success path); the caller should proceed to read
+        ``response['choices']``. A ``dict`` with a non-null top-level
+        ``error`` or a first choice that finished with ``error`` is a
+        failure.
 
         ``str`` describing the upstream failure for any other shape.
         ``JSONResponse`` bodies are unwrapped to surface the provider's
@@ -2448,7 +2551,7 @@ def format_chat_completion_error(response: Any) -> Optional[str]:
         can show the real cause to the parent loop.
     """
     if isinstance(response, dict):
-        return None
+        return _provider_error(response)
     if isinstance(response, JSONResponse):
         return _extract_json_response_error(response)
     if isinstance(response, Response):
@@ -3014,6 +3117,8 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
         "replace_note_content",
         "manage_note",
     },
+    "canvas": {"search_canvases", "manage_canvas"},
+    "artifacts": {"search_artifacts", "manage_artifact"},
     "channels": {
         "search_channels",
         "search_channel_messages",
@@ -3024,7 +3129,7 @@ BUILTIN_TOOL_CATEGORIES: dict[str, set[str]] = {
     "program": {"run_program"},
     "skills": {"view_skill", "read_skill_file", "grep_skill_files"},
     "skills_write": {"update_skill_files", "create_skill"},
-    "tool_creation": {"create_tool"},
+    "tool_creation": {"create_tool", "manage_tool"},
     "models": {"manage_model"},
     "subagents": {"delegate_task", "timer", "send_message"},
     "todos": {"create_tasks", "update_task", "write_todos"},
@@ -3063,6 +3168,8 @@ VALVE_TO_CATEGORY: dict[str, str] = {
     "ENABLE_USERS_TOOLS": "users",
     "ENABLE_MEMORY_TOOLS": "memory",
     "ENABLE_NOTES_TOOLS": "notes",
+    "ENABLE_CANVAS_TOOLS": "canvas",
+    "ENABLE_ARTIFACT_TOOLS": "artifacts",
     "ENABLE_CHANNELS_TOOLS": "channels",
     "ENABLE_CODE_INTERPRETER_TOOLS": "code_interpreter",
     "ENABLE_PROGRAM_TOOLS": "program",
@@ -3676,6 +3783,7 @@ async def build_tools_dict(
             ]
 
         extra_params["__nested_builtin_tools_enabled__"] = False
+        extra_params["__note_chat_without_tool_search__"] = False
         try:
             features = metadata.get("features", {})
 
@@ -3706,7 +3814,7 @@ async def build_tools_dict(
             version = core_version()
             is_note_chat = False
             chat_id = metadata.get("chat_id")
-            if chat_id and (supports_note_chat or version == (0, 11)):
+            if chat_id and (supports_note_chat or version[:2] == (0, 11)):
                 from open_webui.models.chats import Chats
                 from open_webui.utils.chat_id import is_saved_chat_id
 
@@ -3720,6 +3828,9 @@ async def build_tools_dict(
             if supports_note_chat:
                 builtin_kwargs["is_note_chat"] = is_note_chat
 
+            builtin_capability = (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get(
+                "builtin_tools", True
+            )
             use_builtin_tools = is_note_chat or (
                 (
                     metadata.get("params", {}).get("function_calling") == "native"
@@ -3727,9 +3838,12 @@ async def build_tools_dict(
                     else bool(metadata.get("session_id"))
                     and metadata.get("params", {}).get("function_calling") != "legacy"
                 )
-                and (model.get("info", {}).get("meta", {}).get("capabilities") or {}).get("builtin_tools", True)
+                and builtin_capability
             )
             extra_params["__nested_builtin_tools_enabled__"] = use_builtin_tools
+            extra_params["__note_chat_without_tool_search__"] = (
+                is_note_chat and not builtin_capability and version >= (0, 14, 1)
+            )
             all_builtin_tools = (
                 await maybe_await(get_builtin_tools(**builtin_kwargs)) if use_builtin_tools else {}
             )
@@ -3750,7 +3864,7 @@ async def build_tools_dict(
             file_tools_enabled = bool(getattr(valves, "ENABLE_FILE_TOOLS", True))
             notes_tools_enabled = bool(getattr(valves, "ENABLE_NOTES_TOOLS", True))
             knowledge_types = bound_knowledge_types(all_builtin_tools)
-            keep_view_note_for_knowledge = (
+            keep_note_reader_for_knowledge = (
                 (not notes_tools_enabled)
                 and knowledge_tools_enabled
                 and model_knowledge_tools_enabled(model)
@@ -3789,11 +3903,23 @@ async def build_tools_dict(
                 if tool_dict.get("tool_id") in NESTED_EXCLUDED_BUILTIN_IDS:
                     continue
                 if name in disabled_builtin_tools and not (
-                    (name == "view_note" and keep_view_note_for_knowledge)
+                    (name == "view_note" and keep_note_reader_for_knowledge)
+                    or (
+                        name == MANAGE_NOTE
+                        and keep_note_reader_for_knowledge
+                        and "view_note" not in all_builtin_tools
+                    )
                     or (name == "view_file" and keep_view_file)
                     or (name == "display_file" and keep_display_file)
                 ):
                     continue
+                if name == MANAGE_NOTE and (
+                    name in disabled_builtin_tools or "search_notes" not in all_builtin_tools
+                ):
+                    tool_dict = {
+                        **{key: value for key, value in tool_dict.items() if key != "callable"},
+                        NOTE_READER: "valve" if name in disabled_builtin_tools else "core",
+                    }
                 if name not in tools_dict:
                     tools_dict[name] = tool_dict
                     builtin_count += 1
@@ -4154,7 +4280,7 @@ async def run_agent_loop(
     generate_chat_completion = core_chat_completion(extra_params)
 
     agent_requests = AgentRequests(
-        tools_dict or {}, extra_params, await model_custom_tools(filter_pipeline)
+        tools_dict or {}, extra_params, await model_custom_tools(request, filter_pipeline)
     )
 
     current_messages = await agent_requests.prepare(
@@ -4443,7 +4569,15 @@ class Tools:
         )
         ENABLE_NOTES_TOOLS: bool = Field(
             default=True,
-            description="Enable notes tools (search_notes, view_note, manage_note).",
+            description="Enable notes tools (search_notes, manage_note).",
+        )
+        ENABLE_CANVAS_TOOLS: bool = Field(
+            default=True,
+            description="Enable canvas tools (search_canvases, manage_canvas).",
+        )
+        ENABLE_ARTIFACT_TOOLS: bool = Field(
+            default=True,
+            description="Enable artifact tools (search_artifacts, manage_artifact).",
         )
         ENABLE_CHANNELS_TOOLS: bool = Field(
             default=True,
@@ -4490,8 +4624,10 @@ class Tools:
         ENABLE_TOOL_CREATION_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable the tool creation tool (create_tool). "
-                "Off by default because it saves a new workspace tool and runs its code on the server."
+                "Enable workspace tool creation (create_tool or manage_tool). "
+                "With manage_tool, agents can also view the source code of tools the user can edit "
+                "and update those tools. This applies even if the setting was already on. "
+                "Off by default because saving a tool runs its code on the server."
             ),
         )
         ENABLE_MODEL_TOOLS: bool = Field(

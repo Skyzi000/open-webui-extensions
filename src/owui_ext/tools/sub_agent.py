@@ -1,7 +1,7 @@
 """
 title: Sub Agent
 author: skyzi000
-version: 0.6.18
+version: 0.6.19
 license: MIT
 required_open_webui_version: 0.9.6
 description: Run autonomous, tool-heavy tasks in a sub-agent and keep the main chat context clean.
@@ -80,6 +80,7 @@ from owui_ext.shared.notifications import emit_notification
 from owui_ext.shared.prompt_utils import (
     merge_prompt_sections,
     model_custom_tools,
+    saved_model_info,
 )
 from owui_ext.shared.status_text import truncate_status
 from owui_ext.shared.ref_exec import (
@@ -668,10 +669,8 @@ async def _request_loop_summary(
             ):
                 continue
             raise _SummaryFailure(f"Sub-agent compaction summary failed: {exc}") from exc
-        if not isinstance(response, dict):
-            error_text = format_chat_completion_error(response) or (
-                f"Unexpected response type: {type(response).__name__}"
-            )
+        error_text = format_chat_completion_error(response)
+        if error_text is not None:
             if (
                 classify_provider_failure(
                     status_code=getattr(response, "status_code", None),
@@ -1061,7 +1060,7 @@ async def run_sub_agent_loop(
     """
     generate_chat_completion = core_chat_completion(extra_params)
 
-    custom_tools = await model_custom_tools(filter_pipeline)
+    custom_tools = await model_custom_tools(request, filter_pipeline)
     encoder: Any = None
     if compaction.enabled or large_results.mode != "raw":
         encoder, _encoding_name = await asyncio.to_thread(
@@ -1069,9 +1068,7 @@ async def run_sub_agent_loop(
         )
     model_system_prompt: str | None = None
     if compaction.enabled and encoder is not None:
-        from open_webui.models.models import Models
-
-        resolved_model = await Models.get_model_by_id(filter_pipeline["model_id"])
+        resolved_model = await saved_model_info(request, filter_pipeline["model_id"])
         if resolved_model is not None:
             system_prompt = resolved_model.params.model_dump().get("system")
             if isinstance(system_prompt, str) and system_prompt:
@@ -1715,7 +1712,15 @@ class Tools:
         )
         ENABLE_NOTES_TOOLS: bool = Field(
             default=True,
-            description="Enable notes tools (search_notes, view_note, manage_note).",
+            description="Enable notes tools (search_notes, manage_note).",
+        )
+        ENABLE_CANVAS_TOOLS: bool = Field(
+            default=True,
+            description="Enable canvas tools (search_canvases, manage_canvas).",
+        )
+        ENABLE_ARTIFACT_TOOLS: bool = Field(
+            default=True,
+            description="Enable artifact tools (search_artifacts, manage_artifact).",
         )
         ENABLE_CHANNELS_TOOLS: bool = Field(
             default=True,
@@ -1750,8 +1755,10 @@ class Tools:
         ENABLE_TOOL_CREATION_TOOLS: bool = Field(
             default=False,
             description=(
-                "Enable the tool creation tool (create_tool). "
-                "Off by default because it saves a new workspace tool and runs its code on the server."
+                "Enable workspace tool creation (create_tool or manage_tool). "
+                "With manage_tool, agents can also view the source code of tools the user can edit "
+                "and update those tools. This applies even if the setting was already on. "
+                "Off by default because saving a tool runs its code on the server."
             ),
         )
         ENABLE_MODEL_TOOLS: bool = Field(

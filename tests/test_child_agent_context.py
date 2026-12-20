@@ -166,7 +166,7 @@ async def test_children_keep_knowledge_viewers_by_cores_own_file_access_check(mo
     knowledge = valves.get("ENABLE_KNOWLEDGE_TOOLS", True)
     assert all(("view_file" in body["tools"]) is knowledge for body in children)
     notes = valves.get("ENABLE_NOTES_TOOLS", True)
-    assert all(("view_note" in body["tools"]) is (notes or knowledge) for body in children)
+    assert all((h.NOTE_READER in body["tools"]) is (notes or knowledge) for body in children)
 
 
 @pytest.mark.parametrize("knowledge, expected", [
@@ -175,7 +175,7 @@ async def test_children_keep_knowledge_viewers_by_cores_own_file_access_check(mo
     ([{"type": "note"}], False),
     ([], False),
 ], ids=["note", "file", "note without id", "none"])
-async def test_child_keeps_view_note_only_for_bound_note_knowledge(monkeypatch, knowledge, expected):
+async def test_child_keeps_the_note_reader_only_for_bound_note_knowledge(monkeypatch, knowledge, expected):
     sent, _, _ = await h.run_entry(
         monkeypatch, "sub_agent", h.answer,
         extra_models={"child": h.child_model(knowledge=knowledge)},
@@ -184,7 +184,7 @@ async def test_child_keeps_view_note_only_for_bound_note_knowledge(monkeypatch, 
     )
 
     children = [body for body in sent if body["model"] == "child"]
-    assert children and all(("view_note" in body["tools"]) is expected for body in children)
+    assert children and all((h.NOTE_READER in body["tools"]) is expected for body in children)
 
 
 @needs_timer_chat_context
@@ -307,8 +307,8 @@ if hasattr(builtin, "run_program"):
             }
 
         code = (
-            f"await call_tool('view_note', {{'note_id': {json.dumps(note.id)}}})\n"
-            "print(json.dumps(await call_tool('probe', {})))"
+            "await call_tool({!r}, {})\n".format(*h.note_view(note.id))
+            + "print(json.dumps(await call_tool('probe', {})))"
         )
         try:
             sent, _, _ = await h.run_entry(
