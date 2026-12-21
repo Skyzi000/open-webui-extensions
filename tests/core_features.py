@@ -74,6 +74,7 @@ CORE_RUNS_DIRECT_TOOLS = callable(_process_tool_result) and "direct_tool" in ins
 _core_version = tuple(map(int, re.findall(r"\d+", importlib.import_module("open_webui.env").VERSION)[:3]))
 _core_minor = _core_version[:2]
 CORE_GIVES_EACH_REPLY_ITS_MODEL_ID = _core_version >= (0, 13, 4)
+CORE_KEEPS_CHANNEL_PROMPTS_FROM_SUB_AGENTS = _core_version >= (0, 14, 3)
 needs_builtin_session_gate = pytest.mark.skipif(
     _core_minor < (0, 10), reason="Core before 0.10.0 does not gate builtin tools on session_id"
 )

@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 from core_features import (
     CONNECTIONS_SETTING, CORE_GIVES_EACH_REPLY_ITS_MODEL_ID, CORE_GIVES_NOTE_CHATS_ONLY_NOTE_TOOLS, CORE_PRE_RESOLVES_ARENA,
-    CORE_SENDS_A_MODELS_CUSTOM_TOOLS, ID_KEY, ID_PREFIX, helper,
+    CORE_KEEPS_CHANNEL_PROMPTS_FROM_SUB_AGENTS, CORE_SENDS_A_MODELS_CUSTOM_TOOLS, ID_KEY, ID_PREFIX, helper,
     machines, make_user, needs_arena_models, needs_direct_connections, needs_legacy_arena_access,
     needs_builtin_native_gate, needs_builtin_note_gate, needs_builtin_session_gate,
     needs_last_tool_result, needs_machines, needs_no_direct_connections, needs_reasoning_field, needs_router_models,
@@ -4096,6 +4096,19 @@ ROUTED_CHILD = {"id": "child", "owned_by": "openai", "info": {"meta": {
     "subagents": {"model_ids": ["worker"]},
 }, "params": {}}}
 WORKER = {"id": "worker", "owned_by": "openai", "info": {"meta": {}}}
+PARENT_PROMPT = "Parent chat instructions."
+PARENT_CHATS = [
+    pytest.param("chat-1", True, id="chat"),
+    pytest.param(
+        "channel:3c9f1b2e-7d4a-4e8b-9a61-0f2d5c8e7b13",
+        False,
+        id="channel",
+        marks=pytest.mark.skipif(
+            not CORE_KEEPS_CHANNEL_PROMPTS_FROM_SUB_AGENTS,
+            reason="Core before 0.14.3 gives a channel's prompt to its sub-agents",
+        ),
+    ),
+]
 
 
 def capture_sub_agent_chats(monkeypatch):
@@ -4104,10 +4117,18 @@ def capture_sub_agent_chats(monkeypatch):
     created = []
 
     async def insert_new_chat(chat_id, user_id, form_data, *args, **kwargs):
-        created.append(form_data.chat["models"])
+        created.append((form_data.chat, kwargs))
 
     monkeypatch.setattr(Chats, "insert_new_chat", insert_new_chat)
     return created
+
+
+def assert_sub_agent_chats_belong_to(created, chat_id, inherits_prompt):
+    if not CORE_KEEPS_CHANNEL_PROMPTS_FROM_SUB_AGENTS:
+        return
+    for chat, kwargs in created:
+        assert kwargs["internal_meta"]["parent_chat_id"] == chat_id
+        assert (PARENT_PROMPT in chat["params"]["system"]) is inherits_prompt
 
 
 @needs_tool_creation_tool
@@ -4216,7 +4237,10 @@ async def test_sub_agent_video_valve_cannot_override_the_child_builtin_capabilit
 
 @needs_sub_agent_models
 @pytest.mark.parametrize("entry", ENTRIES)
-async def test_children_delegate_to_the_sub_agent_models_they_are_offered(monkeypatch, entry):
+@pytest.mark.parametrize(("chat_id", "inherits_prompt"), PARENT_CHATS)
+async def test_children_delegate_to_the_sub_agent_models_they_are_offered(
+    monkeypatch, entry, chat_id, inherits_prompt
+):
     created = capture_sub_agent_chats(monkeypatch)
     offered = []
 
@@ -4229,18 +4253,20 @@ async def test_children_delegate_to_the_sub_agent_models_they_are_offered(monkey
 
     parent_metadata = {
         "model_id": "parent", "model": {"id": "parent", "owned_by": "arena", "info": {"meta": {}}},
-        "files": None, "tool_ids": ["regular"], "features": {}, "chat_id": "chat-1",
+        "files": None, "tool_ids": ["regular"], "features": {}, "chat_id": chat_id,
         "session_id": "browser", "tool_servers": [],
+        "chat_context": {"messages": [{"role": "system", "content": PARENT_PROMPT}]},
     }
     parent_before = copy.deepcopy(parent_metadata)
     await run_entry(
         monkeypatch, entry, respond, settings={"subagents.enable": True}, parent_metadata=parent_metadata,
         valves={"ENABLE_SUBAGENT_TOOLS": True}, extra_models={"child": ROUTED_CHILD, "worker": WORKER},
-        entry_kwargs={"__chat_id__": "chat-1"},
+        entry_kwargs={"__chat_id__": chat_id},
     )
 
     assert offered and all(models == ["worker"] for models in offered)
-    assert created and all(models == ["worker"] for models in created)
+    assert created and all(chat["models"] == ["worker"] for chat, _ in created)
+    assert_sub_agent_chats_belong_to(created, chat_id, inherits_prompt)
     assert_parent_metadata_unchanged(parent_metadata, parent_before)
 
 
@@ -4452,7 +4478,10 @@ TASK_MODEL_EXTERNAL = (
 
 @needs_sub_agent_models
 @pytest.mark.parametrize("chat", ["single_model", pytest.param("router", marks=needs_routing_before_the_payload), "second_of_two_models"])
-async def test_parallel_tools_delegate_to_the_chat_models_sub_agent_models(monkeypatch, chat):
+@pytest.mark.parametrize(("chat_id", "inherits_prompt"), PARENT_CHATS)
+async def test_parallel_tools_delegate_to_the_chat_models_sub_agent_models(
+    monkeypatch, chat, chat_id, inherits_prompt
+):
     from open_webui.utils import middleware
 
     chat_model = {"id": "chat", "owned_by": "openai", "info": {"meta": {"subagents": {"model_ids": ["worker"]}}}}
@@ -4468,7 +4497,8 @@ async def test_parallel_tools_delegate_to_the_chat_models_sub_agent_models(monke
     request = parallel_request(chat_model, first_model, task_model, WORKER, helper_model, router)
     metadata = await core_chat_tools(
         monkeypatch, request, make_user("admin"), {"single_model": chat_model, "router": router}.get(chat, first_model),
-        sent_to=chat_model if chat == "second_of_two_models" else None, chat_id="chat-1",
+        sent_to=chat_model if chat == "second_of_two_models" else None, chat_id=chat_id,
+        chat_context={"messages": [{"role": "system", "content": PARENT_PROMPT}]},
     )
     assert parallel_tools_model(metadata) == "task"
 
@@ -4479,7 +4509,9 @@ async def test_parallel_tools_delegate_to_the_chat_models_sub_agent_models(monke
     )
 
     reply_model_decides = chat != "second_of_two_models" or hasattr(middleware, "route_chat_model")
-    assert created == [["worker"] if reply_model_decides else ["helper"]]
+    models = [sub_agent_chat["models"] for sub_agent_chat, _ in created]
+    assert models == [["worker"] if reply_model_decides else ["helper"]]
+    assert_sub_agent_chats_belong_to(created, chat_id, inherits_prompt)
 
 
 CURRENT_MODEL_CALLS = {
